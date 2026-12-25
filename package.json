@@ -1,7 +1,7 @@
 {
   "name": "@yungui/omni-score",
-  "version": "0.2.0",
-  "description": "中性乐谱工程文档与 Web 钢琴窗编辑器（core 纯函数 + React UI 适配器）。",
+  "version": "0.2.1",
+  "description": "通用乐谱工程文档",
   "keywords": [
     "score",
     "piano-roll",
