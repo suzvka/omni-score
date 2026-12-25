@@ -6,7 +6,7 @@
 
 | 入口 | 内容 | 运行环境 |
 |---|---|---|
-| `@yungui/omni-score` | 文档模型、编辑原语、时间轴解析/切段、音素时长计划、MIDI 导入导出、段载荷构建、规范指纹 | 纯 JS，零 React / DOM / 网络依赖 |
+| `@yungui/omni-score` | 文档模型、编辑原语、时间轴解析/切段、音素时长计划、MIDI 导入导出、段载荷构建、规范指纹、工程文件 `.osr` 序列化 | 纯 JS，零 React / DOM / 网络依赖 |
 | `@yungui/omni-score/react` | `ScoreEditor`、`useScoreEditor`、`PianoRoll`、`PianoOverview`、渲染队列、WebAudio 播放层 | React + Konva + WebAudio（宿主提供 peer） |
 | `@yungui/omni-score/style.css` | 编辑器样式（`.os-*` 类 + `--os-*` 主题变量默认值） | 浏览器 |
 
@@ -116,6 +116,25 @@ next = applyAutomationDurations(next, [{
 ```
 
 旧版 JSON 的 `note.phonemes: { auto?, edited? }` 仅做运行时兼容读取（按 `legacyPlan` 迁移为下层比例/用户边界比例后走同一投影），新数据只写 `note.syllable`；`setLyric` / `setPinyin` 会清空整组旧 `syllable`，且歌词保留完整 `trim()` 文本不再截成单码点。`mergeSelection` / `splitSelection` 把保留的 `syllable` 归并到组首载体，并按组预算变化等比重建编辑层、保留用户层比例。
+
+## 工程文件（`.osr`）
+
+`.osr` 是工程落盘文件：UTF-8 JSON 文本，顶层结构即 `StudioDoc` v2（`version` 字段兼作文件格式标识，不套额外信封）。读写是纯函数，不绑定文件系统：
+
+```ts
+import { writeFileSync, readFileSync } from 'node:fs';
+import { deserializeOsr, isOsrFileName, osrFileName, serializeOsr } from '@yungui/omni-score';
+
+// 落盘（Node；浏览器侧把 text 包进 Blob 下载，文件名同样用 osrFileName）
+writeFileSync(osrFileName(doc.name), serializeOsr(doc));
+
+// 读取：字符串、Uint8Array 或 ArrayBuffer 均可（如 await file.arrayBuffer()）
+const restored = deserializeOsr(readFileSync('song.osr', 'utf8'));
+```
+
+- `serializeOsr(doc, { pretty? })`：先按读取同一套规则校验再输出排版（对象逐行缩进、曲线 `values` 等标量数组单行、过长时每行 16 项折行）；`pretty: false` 输出紧凑单行。非有限数字、重复 id 等非法数据直接抛错，不产出坏档。
+- `deserializeOsr(input)`：校验并归一化；失败抛带路径的 `osr: <路径>: <原因>`。缺 `curves` 的人声轨补 `emptyCurves(defaultCurveStep(ticksPerBeat))`，不等长曲线按末值（空曲线取 0）补齐到最大长度；未知扩展字段（含旧版 `note.phonemes`）原样保留，新旧版本互读不丢字段。
+- `osrFileName(name)` / `isOsrFileName(fileName)` / `OSR_EXTENSION`：清理文件系统非法字符并追加 `.osr`（已有后缀不重复，空名回落 `untitled.osr`）。
 
 ## 使用示例
 

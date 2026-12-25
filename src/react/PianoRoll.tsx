@@ -16,6 +16,7 @@ import Konva from 'konva';
 import { Circle, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import { HotkeysProvider, defineHotkey, useHotkey, useHotkeys } from '@tanstack/react-hotkeys';
 import type { Studio } from './use-score-editor';
+import type { CanvasGestureHandler, GesturePoint, PianoOverlayContext, PianoOverlaySpec } from './types';
 import type { PhonemeBlock } from '../core/segment';
 import { secToTick, tickToSec } from '../core/timeline';
 import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
@@ -133,7 +134,13 @@ interface NoteVisual {
   strokeWidth: number;
 }
 
-type PianoRollProps = { studio: Studio; rollRef?: RefObject<HTMLDivElement | null> };
+type PianoRollProps = {
+  studio: Studio;
+  rollRef?: RefObject<HTMLDivElement | null>;
+  overlays?: PianoOverlaySpec[];
+  gesture?: CanvasGestureHandler;
+  noteOpacity?: number;
+};
 
 export default function PianoRoll(props: PianoRollProps) {
   return (
@@ -143,7 +150,7 @@ export default function PianoRoll(props: PianoRollProps) {
   );
 }
 
-function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
+function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }: PianoRollProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ w: 960, h: 480 });
   const [drag, setDrag] = useState<Drag>(null);
@@ -156,6 +163,10 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
   /** 音符操作菜单（点击工具：桌面右键 / 触屏长按）。坐标为画布内像素。 */
   const [menu, setMenu] = useState<{ x: number; y: number; noteId: string } | null>(null);
   const dragRef = useRef<Drag>(null);
+  const gestureRef = useRef<CanvasGestureHandler | undefined>(gesture);
+  gestureRef.current = gesture;
+  const gestureCapturedRef = useRef(false);
+  const gestureLastRef = useRef<GesturePoint | null>(null);
   const touchRef = useRef<TouchGesture>(null);
   const activePointers = useRef(new Map<number, { x: number; y: number }>());
   const longPress = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
@@ -336,10 +347,66 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
   }, [playheadTick]);
 
   const snapUnit = (): number => (view.snap > 0 ? Math.max(1, ppq / view.snap) : 30);
-  const pointOf = (e: KonvaEventObject<MouseEvent>): { x: number; y: number } | null =>
+  const pointOf = (e: KonvaEventObject<MouseEvent | PointerEvent>): { x: number; y: number } | null =>
     e.target.getStage()?.getPointerPosition() ?? null;
   /** React style 之外的动态 cursor 改写（hover/拖拽）结束时统一回到这个基准。 */
   const baseCursor = view.tool === 'draw' ? 'crosshair' : 'default';
+  const gestureActive = gesture?.active === true;
+
+  const gesturePointOf = (
+    e: KonvaEventObject<MouseEvent | PointerEvent>,
+    point: { x: number; y: number },
+  ): GesturePoint => ({
+    x: point.x,
+    y: point.y,
+    tick: tickAt(point.x),
+    midi: MAX_MIDI - (point.y - GRID_TOP + view.scrollY) / rowH,
+    inGrid: point.x >= LEFT && point.x <= size.w && point.y >= GRID_TOP && point.y <= GRID_TOP + gridH,
+    button: e.evt.button,
+    shift: e.evt.shiftKey,
+    ctrl: e.evt.ctrlKey,
+    meta: e.evt.metaKey,
+    alt: e.evt.altKey,
+  });
+
+  /** 询问宿主是否接管本次按下；接管后记录捕获，后续 move/up 只路由给宿主。 */
+  const tryGestureDown = (
+    e: KonvaEventObject<MouseEvent | PointerEvent>,
+    point: { x: number; y: number },
+  ): boolean => {
+    const handler = gestureRef.current;
+    if (!handler?.active) return false;
+    const gp = gesturePointOf(e, point);
+    if (!handler.onDown(gp, studio)) return false;
+    gestureCapturedRef.current = true;
+    gestureLastRef.current = gp;
+    return true;
+  };
+
+  const gestureMoveAt = (
+    e: KonvaEventObject<MouseEvent | PointerEvent>,
+    point: { x: number; y: number },
+  ): void => {
+    const gp = gesturePointOf(e, point);
+    gestureLastRef.current = gp;
+    gestureRef.current?.onMove?.(gp, studio);
+  };
+
+  const finishGesture = (
+    e: KonvaEventObject<MouseEvent | PointerEvent>,
+    cancelled = false,
+  ): void => {
+    gestureCapturedRef.current = false;
+    const handler = gestureRef.current;
+    const point = pointOf(e);
+    const gp = point ? gesturePointOf(e, point) : gestureLastRef.current;
+    gestureLastRef.current = null;
+    if (cancelled) {
+      handler?.onCancel?.();
+      return;
+    }
+    if (gp) handler?.onUp?.(gp, studio);
+  };
 
   /** 指针锚定的水平缩放（Ctrl+滚轮 / 标尺与 lane 上滚轮共用）：目标与锚点交给 studio 动画器。 */
   const zoomHorizontal = (point: { x: number; y: number } | null, deltaY: number): void => {
@@ -477,6 +544,10 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
     const point = pointOf(e);
     if (!point) return;
     setMenu(null);
+    if (tryGestureDown(e, point)) {
+      e.evt.preventDefault();
+      return;
+    }
     if (e.evt.button === 1 || e.evt.button === 2) {
       startPan(point, e);
       return;
@@ -538,9 +609,13 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
   };
 
   const onStageMove = (e: KonvaEventObject<MouseEvent>): void => {
-    if (!dragRef.current) return;
     const point = pointOf(e);
     if (!point) return;
+    if (gestureCapturedRef.current) {
+      gestureMoveAt(e, point);
+      return;
+    }
+    if (!dragRef.current) return;
     dragMoveAt(point);
   };
 
@@ -602,6 +677,11 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
   };
 
   const onStageUp = (e: KonvaEventObject<MouseEvent>): void => {
+    if (gestureCapturedRef.current) {
+      finishGesture(e);
+      setActivePianoKey(null);
+      return;
+    }
     dragUpAt(e);
     setActivePianoKey(null);
   };
@@ -756,6 +836,10 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
     const point = pointOf(e);
     if (!point) return;
     setMenu(null);
+    if (activePointers.current.size === 0 && tryGestureDown(e, point)) {
+      hostRef.current?.focus();
+      return;
+    }
     activePointers.current.set(e.evt.pointerId, point);
     if (activePointers.current.size >= 2) {
       beginPinch(point, e.evt.pointerId);
@@ -816,6 +900,10 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
     if (!isTouchPointer(e)) return;
     const point = pointOf(e);
     if (!point) return;
+    if (gestureCapturedRef.current) {
+      gestureMoveAt(e, point);
+      return;
+    }
     if (activePointers.current.has(e.evt.pointerId)) activePointers.current.set(e.evt.pointerId, point);
     if (longPress.current) {
       const lp = longPress.current;
@@ -862,6 +950,12 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
 
   const onStagePointerUp = (e: KonvaEventObject<PointerEvent>): void => {
     if (!isTouchPointer(e)) return;
+    if (gestureCapturedRef.current) {
+      finishGesture(e);
+      setActivePianoKey(null);
+      studio.noteOff();
+      return;
+    }
     const wasPinch = touchRef.current?.kind === 'pinch';
     activePointers.current.delete(e.evt.pointerId);
     clearLongPress();
@@ -896,6 +990,12 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
 
   const onStagePointerCancel = (e: KonvaEventObject<PointerEvent>): void => {
     if (!isTouchPointer(e)) return;
+    if (gestureCapturedRef.current) {
+      finishGesture(e, true);
+      setActivePianoKey(null);
+      studio.noteOff();
+      return;
+    }
     activePointers.current.delete(e.evt.pointerId);
     clearLongPress();
     touchRef.current = null;
@@ -986,13 +1086,25 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
   }, [studio.editing, notes, px, rowH, view.scrollX, view.scrollY, size.w, size.h]);
 
   const hint = noteHint(studio);
+  const noteAlpha = Math.min(1, Math.max(0, noteOpacity));
+  const underOverlays = overlays?.filter((item) => item.slot === 'under-notes') ?? [];
+  const overOverlays = overlays?.filter((item) => item.slot === 'over-notes') ?? [];
+  const overlayContext: PianoOverlayContext = {
+    xOf,
+    yOf,
+    midiAtY: midiAt,
+    rowHeight: rowH,
+    grid: { left: LEFT, top: GRID_TOP, width: Math.max(0, size.w - LEFT), height: gridH },
+    viewportTicks: { from: viewport.fromTick, to: viewport.toTick },
+    studio,
+  };
   const shell: CSSProperties = {
     position: 'relative',
     flex: 1,
     minHeight: 320,
     background: 'var(--os-canvas, #12161c)',
     overflow: 'hidden',
-    cursor: baseCursor,
+    cursor: gestureActive ? (gesture?.cursor ?? baseCursor) : baseCursor,
     outline: 'none',
     touchAction: 'none',
     userSelect: 'none',
@@ -1040,7 +1152,24 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
           </Group>
         </Layer>
 
-        <Layer>
+        {underOverlays.length > 0 && (
+          <Layer listening={false}>
+            <Group
+              clipX={LEFT}
+              clipY={GRID_TOP}
+              clipWidth={Math.max(0, size.w - LEFT)}
+              clipHeight={Math.max(0, gridH)}
+            >
+              {underOverlays.map((spec) => (
+                <Group key={spec.id} listening={false}>
+                  {spec.render(overlayContext)}
+                </Group>
+              ))}
+            </Group>
+          </Layer>
+        )}
+
+        <Layer listening={!gestureActive}>
           {notesShown.map((note) => {
             const selected = studio.selection.has(note.id);
             const muted = studio.dropped.has(note.id);
@@ -1051,7 +1180,7 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
             const fill = muted ? '#39414c' : pressed ? (selected ? '#6cb8ff' : '#57a8f2') : selected ? '#4da3ff' : '#2f7fe0';
             const stroke = unknown ? '#ff5a5a' : pressed ? '#eaf6ff' : selected ? '#cbe6ff' : '#0d1116';
             const strokeWidth = unknown ? 2 : pressed ? 1.5 : 1;
-            const opacity = muted ? 0.5 : 1;
+            const opacity = (muted ? 0.5 : 1) * noteAlpha;
             visual.current.set(note.id, { start: note.start, length: note.length, midi: note.midi, fill, opacity, stroke, strokeWidth });
             return (
               <AnimatedNote
@@ -1060,6 +1189,7 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
                 ty={yOf(note.midi)}
                 animate={!viewChanged && !draft.has(note.id)}
                 entering={enterSet.has(note.id)}
+                opacity={opacity}
                 onMouseDown={(e) => onNoteDown(e, note.id)}
                 onPointerDown={(e) => onNotePointerDown(e, note.id)}
                 onMouseMove={(e) => {
@@ -1087,7 +1217,6 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
                   height={Math.max(3, rowH - 2)}
                   cornerRadius={2}
                   fill={fill}
-                  opacity={opacity}
                   stroke={stroke}
                   strokeWidth={strokeWidth}
                   shadowColor="rgba(34, 211, 238, 0.55)"
@@ -1133,6 +1262,23 @@ function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
             />
           ))}
         </Layer>
+
+        {overOverlays.length > 0 && (
+          <Layer listening={false}>
+            <Group
+              clipX={LEFT}
+              clipY={GRID_TOP}
+              clipWidth={Math.max(0, size.w - LEFT)}
+              clipHeight={Math.max(0, gridH)}
+            >
+              {overOverlays.map((spec) => (
+                <Group key={spec.id} listening={false}>
+                  {spec.render(overlayContext)}
+                </Group>
+              ))}
+            </Group>
+          </Layer>
+        )}
 
         {/* 键位栏 + 标尺 + 段状态带 + 底部音素编辑 lane（默认吃事件：琴键与边界手柄可点） */}
         <Layer>
@@ -1340,6 +1486,7 @@ function AnimatedNote({
   ty,
   animate,
   entering,
+  opacity,
   onMouseDown,
   onPointerDown,
   onMouseMove,
@@ -1351,6 +1498,7 @@ function AnimatedNote({
   ty: number;
   animate: boolean;
   entering: boolean;
+  opacity: number;
   onMouseDown: (e: KonvaEventObject<MouseEvent>) => void;
   onPointerDown: (e: KonvaEventObject<PointerEvent>) => void;
   onMouseMove: (e: KonvaEventObject<MouseEvent>) => void;
@@ -1400,7 +1548,7 @@ function AnimatedNote({
   );
 
   return (
-    <Group ref={ref} x={tx} y={ty} onMouseDown={onMouseDown} onPointerDown={onPointerDown} onMouseMove={onMouseMove} onMouseLeave={onMouseLeave} onDblClick={onDblClick}>
+    <Group ref={ref} x={tx} y={ty} opacity={opacity} onMouseDown={onMouseDown} onPointerDown={onPointerDown} onMouseMove={onMouseMove} onMouseLeave={onMouseLeave} onDblClick={onDblClick}>
       {children}
     </Group>
   );

@@ -7,6 +7,7 @@
 export * from './core/types';
 export * from './core/tracks';
 export * from './core/curves';
+export * from './core/curve-layers';
 export * from './core/audio';
 export * from './core/timeline';
 export * from './core/doc-ops';
@@ -15,3 +16,4 @@ export * from './core/midi';
 export * from './core/edge-padding';
 export * from './core/segment';
 export * from './core/fingerprint';
+export * from './core/osr';

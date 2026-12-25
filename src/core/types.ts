@@ -123,6 +123,16 @@ export interface VocalTrack {
   notes: StudioNote[];
   /** 参数曲线（所有曲线共享同一 tick 网格，时间轴对齐）。 */
   curves: VocalCurves;
+  /** 宿主自定义曲线容器（key 由宿主约定，如 'pitch'）；编辑器不解释其含义。 */
+  curveLayers?: Record<string, SparseCurve>;
+}
+
+/** 宿主自定义的稀疏曲线：独立步长网格，从 tick 0 起算；`null` 为空洞（宿主自行决定回退语义）。 */
+export interface SparseCurve {
+  /** 相邻采样点的 tick 间隔（> 0），每条曲线独立维护。 */
+  stepTick: number;
+  /** 采样值；索引 i 对应 tick = i × stepTick；`null` 表示该网格点无值。 */
+  values: (number | null)[];
 }
 
 /**

@@ -16,6 +16,7 @@ import {
   type CurveSlice,
   type LegacyNotePhonemePlan,
   type Segment,
+  type SparseCurve,
   type Syllable,
   type SyllableSpec,
 } from './types';
@@ -47,6 +48,8 @@ export interface SegmentPayload {
   tailPadSeconds: number;
   /** 段内参数曲线切片（与笔记同一 tick 时间轴；无曲线时为空）。 */
   curves: CurveSlice;
+  /** 宿主自定义曲线层快照（活动人声轨 `VocalTrack.curveLayers`；编辑器不解释其含义，供宿主后端消费）。 */
+  curveLayers?: Record<string, SparseCurve>;
 }
 
 /** 详版构建结果：契约载荷 + 边界元数据（UI 拖拽/预览派生视图，不进默认指纹）。 */
@@ -94,6 +97,8 @@ export interface BuildSegmentPayloadOptions {
   tailPadSeconds?: number;
   /** 可选覆盖音节计划查找（未给则直接读 TimelineNote.syllable）。 */
   planOf?: SyllablePlanLookup;
+  /** 活动人声轨的自定义曲线层（原样进 payload.curveLayers）。 */
+  curveLayers?: Record<string, SparseCurve>;
 }
 
 interface Unit {
@@ -247,6 +252,9 @@ export function buildSegmentPayloadDetailed(
       headPadSeconds: headPad,
       tailPadSeconds: tailPad,
       curves: segment.curves ?? emptyCurveSlice(),
+      ...(options.curveLayers && Object.keys(options.curveLayers).length
+        ? { curveLayers: options.curveLayers }
+        : {}),
     },
     plan,
   };

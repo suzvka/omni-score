@@ -72,6 +72,10 @@ export default function ScoreEditor(props: ScoreEditorProps) {
     renderConfig,
     renderSettingsSlot,
     curvePresets,
+    pianoOverlays,
+    showCurveLane = true,
+    noteOpacity,
+    canvasGesture,
     hostError,
     restSplitSeconds,
     storagePrefix,
@@ -88,6 +92,8 @@ export default function ScoreEditor(props: ScoreEditorProps) {
     renderConfig,
     restSplitSeconds,
     storagePrefix,
+    transformCommit: props.transformCommit,
+    suspendAutoPrewarm: canvasGesture?.active === true,
   });
   const [pending, setPending] = useState<{ input: MidiImport; name: string } | null>(null);
   const [railOpen, setRailOpen] = useState(false);
@@ -226,8 +232,14 @@ export default function ScoreEditor(props: ScoreEditorProps) {
       >
         {studio.activeVocal ? (
           <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-            <PianoRoll studio={studio} rollRef={rollRef} />
-            <CurveLane studio={studio} presets={curvePresets} />
+            <PianoRoll
+              studio={studio}
+              rollRef={rollRef}
+              overlays={pianoOverlays}
+              gesture={canvasGesture}
+              noteOpacity={noteOpacity}
+            />
+            {showCurveLane && <CurveLane studio={studio} presets={curvePresets} />}
           </div>
         ) : (
           <AudioTrackEditor studio={studio} />

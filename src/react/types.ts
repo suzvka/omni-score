@@ -8,6 +8,60 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { PhonemeAutomationLayer, PhonemeUserLayer, Segment, StudioDoc, SyllableSpec } from '../core/types';
 import type { SegmentPayload, SyllableResolver } from '../core/segment';
+import type { Studio } from './use-score-editor';
+
+/** 画布叠加层渲染上下文：宿主用共享坐标换算出自己的曲线位置。 */
+export interface PianoOverlayContext {
+  /** tick → 画布内横坐标（px）。 */
+  xOf: (tick: number) => number;
+  /** MIDI 音高 → 画布内纵坐标（px，与钢琴键行对齐）。 */
+  yOf: (midi: number) => number;
+  /** 画布内纵坐标 → MIDI 音高。 */
+  midiAtY: (y: number) => number;
+  /** 当前钢琴键行高（px）。 */
+  rowHeight: number;
+  /** 网格区矩形（px，相对画布左上角）；overlay 会被裁剪到此区域内。 */
+  grid: { left: number; top: number; width: number; height: number };
+  /** 当前视口可见的 tick 范围（用于裁剪/抽稀）。 */
+  viewportTicks: { from: number; to: number };
+  /** 编辑器状态（读文档、提交等）。 */
+  studio: Studio;
+}
+
+/** 宿主自定义的钢琴窗叠加层；`render` 返回 react-konva 节点（层本身 listening=false，不接收事件）。 */
+export interface PianoOverlaySpec {
+  id: string;
+  /** `under-notes` 在背景网格之上、音符之下；`over-notes` 在音符之上。 */
+  slot: 'under-notes' | 'over-notes';
+  render: (ctx: PianoOverlayContext) => ReactNode;
+}
+
+/** 画布手势事件点：像素坐标已换算为 tick / MIDI，宿主自行决定值域映射。 */
+export interface GesturePoint {
+  x: number;
+  y: number;
+  tick: number;
+  /** 指针位置的连续 MIDI 值（未取整/未钳制；y→音高光标映射用）。 */
+  midi: number;
+  /** 指针是否落在钢琴窗网格区内（非标尺/键位栏/底部 lane）。 */
+  inGrid: boolean;
+  button: number;
+  shift: boolean;
+  ctrl: boolean;
+  meta: boolean;
+  alt: boolean;
+}
+
+/** 宿主自定义画布手势接管接口；`onDown` 返回 true 表示本次笔画由宿主接管。 */
+export interface CanvasGestureHandler {
+  active: boolean;
+  /** 激活时画布光标（缺省沿用编辑器默认光标）。 */
+  cursor?: string;
+  onDown: (e: GesturePoint, studio: Studio) => boolean;
+  onMove?: (e: GesturePoint, studio: Studio) => void;
+  onUp?: (e: GesturePoint, studio: Studio) => void;
+  onCancel?: () => void;
+}
 
 export interface RenderStageEvent {
   stage: string;
@@ -79,6 +133,14 @@ export interface UseScoreEditorOptions {
   restSplitSeconds?: number;
   /** 本地偏好键前缀（默认 'omni-score'）。 */
   storagePrefix?: string;
+  /**
+   * 提交前变换钩子：内部每次用户编辑 commit 前同步调用一次（纯函数）。
+   * 宿主可在 next 上同步修改自己的扩展数据（如 `curveLayers`）以响应音符变化；返回 prev 可取消本次提交。
+   * undo/redo 直接恢复历史快照，不会触发该钩子。
+   */
+  transformCommit?: (prev: StudioDoc, next: StudioDoc) => StudioDoc;
+  /** 为 true 时暂停自动预渲染（播放中仍按需补渲）；用于宿主连续编辑期间避免反复触发推理。 */
+  suspendAutoPrewarm?: boolean;
 }
 
 /** 宿主预置的参数曲线描述：编辑器不理解曲线含义，仅用于值域/配色/默认值。 */
@@ -100,6 +162,14 @@ export interface ScoreEditorProps extends UseScoreEditorOptions {
   renderSettingsSlot?: ReactNode;
   /** 参数曲线预设（宿主可定义 id/值域/标签/颜色；缺省用 0..1 与自动配色）。 */
   curvePresets?: CurvePreset[];
+  /** 钢琴窗叠加层（宿主自定义绘制，slot 决定在音符之上或之下）；层不接收输入事件。 */
+  pianoOverlays?: PianoOverlaySpec[];
+  /** 是否显示内置底部 CurveLane（默认 true）。 */
+  showCurveLane?: boolean;
+  /** 音符整体不透明度（0..1，默认 1）；宿主开启叠加编辑工具时可调低以突出曲线。 */
+  noteOpacity?: number;
+  /** 画布手势接管：active 且 onDown 返回 true 时，PianoRoll 跳过音符编辑/平移，把本次笔画路由给宿主。 */
+  canvasGesture?: CanvasGestureHandler;
   /** 宿主侧错误提示（例如目录加载失败）：与编辑器自身错误一起显示在画布浮层。 */
   hostError?: string | null;
   className?: string;

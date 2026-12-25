@@ -231,6 +231,8 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     renderConfig,
     restSplitSeconds: restSplitOption,
     storagePrefix = 'omni-score',
+    transformCommit,
+    suspendAutoPrewarm = false,
   } = options;
   const restSplitSeconds = restSplitOption ?? DEFAULT_REST_SPLIT;
   const prewarmStorageKey = `${storagePrefix}-prewarm`;
@@ -252,6 +254,8 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   const docRef = useRef(doc);
   const onDocChangeRef = useRef(onDocChange);
   onDocChangeRef.current = onDocChange;
+  const transformCommitRef = useRef(transformCommit);
+  transformCommitRef.current = transformCommit;
   const backendRef = useRef(backend);
   backendRef.current = backend;
   const [past, setPast] = useState<StudioDoc[]>([]);
@@ -462,9 +466,12 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
 
   /** 提交一次编辑并压历史（拖动结束、歌词落盘都走这里，拖动过程用 draft 不入栈）。 */
   const commit = useCallback((next: StudioDoc): void => {
-    setPast((stack) => [...stack.slice(-150), docRef.current]);
+    const prev = docRef.current;
+    const mapped = transformCommitRef.current ? transformCommitRef.current(prev, next) : next;
+    if (mapped === prev) return;
+    setPast((stack) => [...stack.slice(-150), prev]);
     setFuture([]);
-    apply(next);
+    apply(mapped);
   }, [apply]);
 
   const undo = useCallback((): void => {
@@ -565,6 +572,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       const detailed = buildSegmentPayloadDetailed(segment, resolve, {
         language,
         trackLanguage: activeVocal?.language,
+        curveLayers: activeVocal?.curveLayers,
       });
       const payload = detailed.payload;
       const fingerprint = backend.fingerprint
@@ -584,7 +592,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         boundaries: detailed.plan.boundaries,
       };
     });
-  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language]);
+  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language, activeVocal?.curveLayers]);
 
   const viewsWithStatus = useMemo<SegmentView[]>(() => views.map((item) => ({
     ...item,
@@ -823,8 +831,8 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   }, [pendingSignature]);
   useEffect(() => {
     const transporting = playing || paused;
-    // 关掉预热且未在播放 → 不自动发；播放中的补漏与开关无关。
-    if (!canRender || (!autoPrewarm && !transporting)) return undefined;
+    // 宿主挂起、或关掉预热且未在播放 → 不自动发；播放中的补漏与开关/挂起无关。
+    if (!canRender || ((suspendAutoPrewarm || !autoPrewarm) && !transporting)) return undefined;
     const timer = window.setTimeout(() => {
       if (userCancelledRef.current && !transporting) return;
       syncQueue(transporting ? 'target' : 'all');
@@ -833,7 +841,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     return () => window.clearTimeout(timer);
     // pendingSignature 而非 viewsWithStatus：只有「待渲染集合」变了才需要重新整表交给队列。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoPrewarm, canRender, pendingSignature, playing, paused, syncQueue]);
+  }, [autoPrewarm, suspendAutoPrewarm, canRender, pendingSignature, playing, paused, syncQueue]);
 
   /** 播放头同步给队列（节流）：并发档位按「距下一段还有多久」重算。 */
   useEffect(() => {
