@@ -1,0 +1,70 @@
+/*
+ * @yungui/omni-score 编辑器样式：所有颜色走 --os-* 自定义属性并带深色 DAW 默认值，
+ * 宿主可在容器或祖先上覆盖同名变量以接入自己的主题（双主题跟随宿主）。
+ */
+
+.os-panel {
+  background: var(--os-bg-surface, #0f141e);
+  border: 1px solid var(--os-border-subtle, rgba(148, 163, 184, 0.16));
+  border-radius: 14px;
+}
+
+.os-panel-elevated {
+  background: var(--os-bg-elevated, #151c29);
+  border: 1px solid var(--os-border-strong, rgba(148, 163, 184, 0.28));
+  border-radius: 14px;
+  box-shadow: var(--os-shadow-elevated, none);
+}
+
+.os-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 150ms ease, transform 150ms ease, opacity 150ms ease;
+  text-decoration: none;
+}
+
+.os-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.os-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.os-input,
+.os-select {
+  border-radius: 9px;
+  border: 1px solid var(--os-border-strong, rgba(148, 163, 184, 0.28));
+  background: var(--os-bg-input, #0a0e17);
+  color: var(--os-text-primary, #f1f5f9);
+  padding: 8px 11px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.os-input:focus,
+.os-select:focus {
+  border-color: var(--os-accent-cyan, #22d3ee);
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.14);
+}
+
+@keyframes os-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}

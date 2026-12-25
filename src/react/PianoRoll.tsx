@@ -1,0 +1,1727 @@
+'use client';
+
+/**
+ * 钢琴窗视图层（react-konva）。
+ *
+ * 只做两件事：坐标 ↔ 数据、指针 → 编辑动作。状态全在 useScoreEditor。
+ * 拖动期间用本地 draft 表达，松手才 commit 一次 —— 一次连续拖动 = 一步撤销。
+ * 歌词画在音符矩形内部（不再单独占行）；画布底部是音素编辑 lane，
+ * 块宽度 = 推理实际供值的音素时长（段内有效序列），拖共享边界即改音素时长。
+ * 段视图的相对秒统一换算回绝对 tick（段起点 tick + 秒×网格），与音符网格共用坐标函数，缩放不漂移。
+ */
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, ReactNode, RefObject } from 'react';
+import type { KonvaEventObject } from 'konva/lib/Node';
+import Konva from 'konva';
+import { Circle, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
+import { HotkeysProvider, defineHotkey, useHotkey, useHotkeys } from '@tanstack/react-hotkeys';
+import type { Studio } from './use-score-editor';
+import type { PhonemeBlock } from '../core/segment';
+import { secToTick, tickToSec } from '../core/timeline';
+import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
+
+/** 视图动画：拖拽即时；非拖拽位移/出入场/编辑反馈走 Konva tween；缩放动画由 use-studio 的 rAF 逼近承载。 */
+const ANIM_MOVE = 0.12;
+const ANIM_FADE = 0.16;
+const ANIM_FLASH = 0.22;
+const GHOST_LIMIT = 40;
+const FLASH_LIMIT = 20;
+const EASE_OUT = Konva.Easings.EaseOut;
+
+/** 左侧键位栏宽度 / 顶部标尺 / 段状态带 / 底部音素编辑 lane 的高度。 */
+const LEFT = 70;
+const RULER_H = 20;
+const SEG_H = 6;
+const GRID_TOP = RULER_H + SEG_H;
+const LANE_H = 30;
+const HANDLE_ZONE = 5;
+const MAX_MIDI = 127;
+const RESIZE_ZONE = 8;
+const STATUS_FILL: Record<string, string> = {
+  idle: '#2c333d',
+  queued: '#3c6ea5',
+  rendering: '#d8a13a',
+  ready: '#2f9e6b',
+  failed: '#c4453f',
+};
+const BLACK_KEY = new Set([1, 3, 6, 8, 10]);
+/** 音素编辑 lane 调色板：深色画布上取更高对比的钢蓝/亮青组合；描边刻意提亮，保证边界可视性。 */
+const PHONEME_COLOR = {
+  voice: '#31618d',
+  voiceDragging: '#4b8cc4',
+  rest: '#20262e',
+  unknown: '#5c2f33',
+  border: '#8ca2bf',
+  borderRest: '#55637a',
+  borderUnknown: '#c96e63',
+  borderDragging: '#22d3ee',
+  text: '#d7e3f2',
+  textRest: '#7d8ca0',
+  textUnknown: '#f2aca4',
+  activeLine: '#22d3ee',
+  hoverLine: 'rgba(34, 211, 238, 0.85)',
+} as const;
+
+interface Geom {
+  start: number;
+  length: number;
+  midi: number;
+}
+
+type Drag =
+  | { kind: 'move'; ids: string[]; anchor: string; anchorStart: number; anchorMidi: number; grab: number; dx: number; dy: number; moved: boolean; drawnId?: string }
+  | { kind: 'resize'; id: string; endTick: number }
+  | { kind: 'marquee'; fromTick: number; fromMidi: number; toTick: number; toMidi: number; additive: boolean }
+  | { kind: 'phoneme'; segmentIndex: number; blockIndex: number; sec: number; grab: number }
+  /** FL 心智：右键/中键拖拽平移视图（从空白或键位栏发起，划过音符不删）。 */
+  | { kind: 'pan'; baseScrollX: number; baseScrollY: number; startX: number; startY: number }
+  /** 右键删除会话：按住右键划过音符连续删除。 */
+  | { kind: 'erase' }
+  /** 标尺按住拖动 scrub。 */
+  | { kind: 'scrub' }
+  | null;
+
+/** 触屏专有手势（dragRef 状态机之外）：键位栏/音素 lane 滑动视作滚轮、双指捏合缩放。
+ * 单指的音符选中/移动/平移/创建/框选/音素边界/scrub 复用 dragRef 与鼠标同一套提交路径。 */
+type TouchGesture =
+  | { kind: 'rows'; lastY: number; startY: number; midi: number; moved: boolean }
+  | { kind: 'time'; lastX: number; startX: number; moved: boolean }
+  | { kind: 'pinch'; dist: number }
+  | null;
+
+const clampMidi = (value: number): number => Math.min(MAX_MIDI, Math.max(0, Math.round(value)));
+
+/** 触屏阈值：滑动手势生效位移 / 长按时长 / 捏合起效最小指距。 */
+const TOUCH_SLOP = 8;
+const LONG_PRESS_MS = 500;
+const PINCH_MIN_DIST = 24;
+
+/** TanStack Hotkeys scope：画布层常驻；菜单层独占，打开时挂起画布层。 */
+const CANVAS_SCOPE = 'omni-score-canvas';
+const MENU_SCOPE = 'omni-score-menu';
+
+/** 删除退场的音符残影：按几何量存储，渲染时换算像素，视图变化时仍能对位。 */
+interface GhostNoteModel {
+  key: number;
+  start: number;
+  length: number;
+  midi: number;
+  fill: string;
+  opacity: number;
+  stroke: string;
+  strokeWidth: number;
+}
+
+/** 松手/边界提交的一闪而过反馈。 */
+interface FlashModel {
+  key: number;
+  kind: 'note' | 'line';
+  start: number;
+  length: number;
+  midi: number;
+  tick: number;
+}
+
+/** 音符最后一次渲染的视觉快照（供 ghost/flash 取色取形）。 */
+interface NoteVisual {
+  start: number;
+  length: number;
+  midi: number;
+  fill: string;
+  opacity: number;
+  stroke: string;
+  strokeWidth: number;
+}
+
+type PianoRollProps = { studio: Studio; rollRef?: RefObject<HTMLDivElement | null> };
+
+export default function PianoRoll(props: PianoRollProps) {
+  return (
+    <HotkeysProvider scope={CANVAS_SCOPE}>
+      <PianoRollCanvas {...props} />
+    </HotkeysProvider>
+  );
+}
+
+function PianoRollCanvas({ studio, rollRef }: PianoRollProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ w: 960, h: 480 });
+  const [drag, setDrag] = useState<Drag>(null);
+  const [draft, setDraft] = useState<Map<string, Geom>>(new Map());
+  const [focused, setFocused] = useState(false);
+  const [ghosts, setGhosts] = useState<GhostNoteModel[]>([]);
+  const [flashes, setFlashes] = useState<FlashModel[]>([]);
+  const [activePianoKey, setActivePianoKey] = useState<number | null>(null);
+  const [hoverHandleTick, setHoverHandleTick] = useState<number | null>(null);
+  /** 音符操作菜单（点击工具：桌面右键 / 触屏长按）。坐标为画布内像素。 */
+  const [menu, setMenu] = useState<{ x: number; y: number; noteId: string } | null>(null);
+  const dragRef = useRef<Drag>(null);
+  const touchRef = useRef<TouchGesture>(null);
+  const activePointers = useRef(new Map<number, { x: number; y: number }>());
+  const longPress = useRef<{ timer: number; x: number; y: number; id: string } | null>(null);
+  const overlayKey = useRef(0);
+  const knownIds = useRef<Set<string> | null>(null);
+  const visual = useRef(new Map<string, NoteVisual>());
+  const lastViewKey = useRef<string | null>(null);
+  const { view, doc, notes } = studio;
+  const px = view.pxPerTick;
+  const rowH = view.rowHeight;
+  const ppq = doc.ticksPerBeat;
+  const gridH = Math.max(80, size.h - GRID_TOP - LANE_H);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return undefined;
+    const sync = (): void => {
+      const next = { w: Math.max(320, host.clientWidth), h: Math.max(280, host.clientHeight) };
+      setSize(next);
+      studio.setRollViewport({ gridW: next.w - LEFT, gridH: Math.max(80, next.h - GRID_TOP - LANE_H) });
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(host);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 歌词编辑点外自动退出：编辑开着时点击编辑框（含候选拼音按钮）以外的任何位置都关
+  // 编辑——document 捕获阶段 pointerdown 兜底画布外的豁免区（transport/工具栏编辑组/
+  // 预览区的 data-keep-selection）与 main 之外的顶栏。只关编辑不动选区，豁免区原本
+  // 的"不清选区"语义不受影响；监听 pointer 而非 mouse 是因为触屏画布 pointerdown
+  // preventDefault 会阻断兼容鼠标事件。画布内点空白/其他音符的原生失焦链路不变，
+  // 本监听先行只关编辑，后续 Konva 路径照常（幂等）。
+  useEffect(() => {
+    if (!studio.editing) return undefined;
+    const setEditing = studio.setEditing;
+    const onPointerDown = (e: PointerEvent): void => {
+      if (e.target instanceof HTMLElement && e.target.closest('[data-lyric-editor]')) return;
+      setEditing(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [studio.editing, studio.setEditing]);
+
+  // ── 坐标 ──
+  const xOf = (tick: number): number => LEFT + tick * px - view.scrollX;
+  const yOf = (midi: number): number => GRID_TOP + (MAX_MIDI - midi) * rowH - view.scrollY;
+  const tickAt = (x: number): number => (x - LEFT + view.scrollX) / px;
+  const midiAt = (y: number): number => MAX_MIDI - Math.floor((y - GRID_TOP + view.scrollY) / rowH);
+  const spanTick = notes.reduce((max, note) => Math.max(max, note.start + note.length), 0);
+  const clampScroll = (next: Partial<{ scrollX: number; scrollY: number }>): void => {
+    studio.setView((prev) => ({
+      ...prev,
+      scrollX: next.scrollX === undefined ? prev.scrollX : Math.max(0, Math.min(Math.max(0, spanTick * px - (size.w - LEFT)), next.scrollX)),
+      scrollY: next.scrollY === undefined ? prev.scrollY : Math.max(0, Math.min(Math.max(0, 128 * rowH - gridH), next.scrollY)),
+    }));
+  };
+
+  // ── 视口范围（虚拟化：只画看得见的面板行、拍线、音符、音节） ──
+  const viewport = useMemo(() => {
+    const fromTick = Math.max(0, Math.floor(view.scrollX / px) - 1);
+    const toTick = Math.ceil((view.scrollX + size.w - LEFT) / px) + 1;
+    const topRow = Math.max(0, Math.floor(view.scrollY / rowH));
+    const bottomRow = Math.min(127, topRow + Math.ceil(gridH / rowH) + 1);
+    return { fromTick, toTick, midiHigh: MAX_MIDI - topRow, midiLow: MAX_MIDI - bottomRow };
+  }, [px, rowH, view.scrollX, view.scrollY, size.w, gridH]);
+
+  const beats = useMemo(() => {
+    const items: Array<{ tick: number; bar: boolean; label: boolean }> = [];
+    for (let tick = Math.floor(viewport.fromTick / ppq) * ppq; tick <= viewport.toTick; tick += ppq) {
+      const beat = Math.round(tick / ppq);
+      items.push({ tick, bar: beat % 4 === 0, label: beat % 16 === 0 });
+    }
+    return items;
+  }, [ppq, viewport]);
+
+  const rows = useMemo(() => {
+    const items: Array<{ midi: number; y: number; black: boolean }> = [];
+    for (let midi = viewport.midiLow; midi <= viewport.midiHigh; midi += 1) {
+      items.push({ midi, y: GRID_TOP + (MAX_MIDI - midi) * rowH - view.scrollY, black: BLACK_KEY.has(midi % 12) });
+    }
+    return items;
+  }, [viewport, rowH, view.scrollY]);
+
+  /** 段视图（相对秒）→ 绝对 tick：段起点 + 秒折算。
+   * 拖拽音素边界期间，受影响段的块时序用本地 live 值重排（松手才提交）。 */
+  const offset = (segmentStartTick: number, sec: number): number => segmentStartTick + secToTick(sec, doc.tempo, ppq);
+  const phonemeCells = useMemo(() => {
+    const live = drag?.kind === 'phoneme' ? drag : null;
+    const cells: Array<{ from: number; to: number; block: PhonemeBlock; dragging: boolean }> = [];
+    for (const item of studio.views) {
+      const blocks = item.blocks;
+      const bi = live && live.segmentIndex === item.segment.index ? live.blockIndex : -1;
+      const boundary = bi >= 0 ? item.boundaries[bi] : undefined;
+      const livePos = bi >= 0 && boundary && !boundary.locked
+        ? Math.min(Math.max(live!.sec, boundary.minPositionSec), boundary.maxPositionSec)
+        : null;
+      const totalSec = blocks.reduce((sum, block) => sum + block.durSec, 0);
+      let startSec = 0;
+      for (let i = 0; i < blocks.length; i += 1) {
+        const block = blocks[i]!;
+        const baseEnd = i < blocks.length - 1
+          ? item.boundaries[i]?.positionSec ?? startSec + block.durSec
+          : totalSec;
+        const endSec = i === bi && livePos !== null ? livePos : baseEnd;
+        cells.push({
+          from: offset(item.segment.startTick, startSec),
+          to: offset(item.segment.startTick, endSec),
+          block,
+          dragging: bi >= 0 && (i === bi || i === bi + 1),
+        });
+        startSec = endSec;
+      }
+    }
+    return cells;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studio.views, drag, doc.tempo, ppq]);
+
+  const playheadTick = secToTick(studio.playhead, doc.tempo, ppq);
+  /** 拖动音素边界时，当前共享边界的绝对 tick（青色高亮线位置）。 */
+  const draggingBoundary = useMemo(() => {
+    if (drag?.kind !== 'phoneme') return null;
+    const idx = phonemeCells.findIndex((cell) => cell.dragging);
+    return idx >= 0 ? phonemeCells[idx + 1]?.from ?? null : null;
+  }, [phonemeCells, drag]);
+  const notesShown = useMemo(
+    () =>
+      notes
+        .map((note) => (draft.has(note.id) ? { ...note, ...draft.get(note.id)! } : note))
+        .filter((note) => note.start + note.length >= viewport.fromTick && note.start <= viewport.toTick),
+    [notes, draft, viewport],
+  );
+
+  // ── 视图变换：滚动即时套用；缩放由 use-studio 逐帧动画推进（viewKey 每帧变化 → 音符即时落位，不叠 tween）──
+  const viewKey = `${px}|${rowH}|${view.scrollX}|${view.scrollY}`;
+  const viewChanged = lastViewKey.current !== null && lastViewKey.current !== viewKey;
+  useEffect(() => {
+    lastViewKey.current = viewKey;
+  });
+
+  // 出入场 diff：对 doc 全量 id 集合对比，虚拟化滚入视口的音符不算"出现"，不误触发淡入
+  const enterSet = useMemo(() => {
+    const prev = knownIds.current;
+    if (!prev) return new Set<string>();
+    const added = new Set<string>();
+    for (const note of notes) if (!prev.has(note.id)) added.add(note.id);
+    return added;
+  }, [notes]);
+
+  useEffect(() => {
+    const prev = knownIds.current;
+    const alive = new Set<string>();
+    for (const note of notes) alive.add(note.id);
+    knownIds.current = alive;
+    if (!prev) return;
+    for (const id of prev) {
+      if (alive.has(id)) continue;
+      const snap = visual.current.get(id);
+      if (!snap) continue;
+      const key = ++overlayKey.current;
+      setGhosts((items) => [...items, { key, ...snap }].slice(-GHOST_LIMIT));
+    }
+    for (const id of [...visual.current.keys()]) if (!alive.has(id)) visual.current.delete(id);
+  }, [notes]);
+
+  const pushFlash = (flash: Omit<FlashModel, 'key'>): void => {
+    const key = ++overlayKey.current;
+    setFlashes((items) => [...items, { ...flash, key }].slice(-FLASH_LIMIT));
+  };
+
+  // 播放时自动跟随播放头
+  useEffect(() => {
+    if (!studio.playing) return;
+    const x = LEFT + playheadTick * px - view.scrollX;
+    if (x > size.w - 90 || x < LEFT + 6) clampScroll({ scrollX: playheadTick * px - (size.w - LEFT) * 0.2 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playheadTick]);
+
+  const snapUnit = (): number => (view.snap > 0 ? Math.max(1, ppq / view.snap) : 30);
+  const pointOf = (e: KonvaEventObject<MouseEvent>): { x: number; y: number } | null =>
+    e.target.getStage()?.getPointerPosition() ?? null;
+  /** React style 之外的动态 cursor 改写（hover/拖拽）结束时统一回到这个基准。 */
+  const baseCursor = view.tool === 'draw' ? 'crosshair' : 'default';
+
+  /** 指针锚定的水平缩放（Ctrl+滚轮 / 标尺与 lane 上滚轮共用）：目标与锚点交给 studio 动画器。 */
+  const zoomHorizontal = (point: { x: number; y: number } | null, deltaY: number): void => {
+    const anchorTick = point ? tickAt(point.x) : view.scrollX / px;
+    const offsetLeft = point ? point.x - LEFT : size.w * 0.4;
+    studio.zoomTime(Math.exp(-deltaY * 0.0016), anchorTick, offsetLeft);
+  };
+
+  /** 指针行锚定的行高缩放（Alt+滚轮 / 键位栏上滚轮共用）：缩放后锚点内容仍留在指针下。 */
+  const zoomVertical = (point: { x: number; y: number } | null, deltaY: number): void => {
+    const anchorMidi = point
+      ? MAX_MIDI - (point.y - GRID_TOP + view.scrollY) / rowH
+      : MAX_MIDI - (view.scrollY + gridH / 2) / rowH;
+    const offsetTop = point ? point.y - GRID_TOP : gridH / 2;
+    studio.zoomRows(Math.exp(-deltaY * 0.0016), anchorMidi, offsetTop);
+  };
+
+  const startPan = (point: { x: number; y: number }, e?: KonvaEventObject<MouseEvent | PointerEvent>): void => {
+    studio.stopViewAnim();
+    const evt = e?.evt;
+    if (evt && 'button' in evt && evt.button === 1) evt.preventDefault();
+    const stage = e ? e.target.getStage() : null;
+    if (stage) stage.container().style.cursor = 'grabbing';
+    dragRef.current = { kind: 'pan', baseScrollX: view.scrollX, baseScrollY: view.scrollY, startX: point.x, startY: point.y };
+  };
+
+  /** 绘制模式 hover 光标：音符右缘判定区 = 双向箭头（与 noteDownAction 的 resize 判定同一套几何与选区条件），其余保持十字。 */
+  const updateNoteCursor = (e: KonvaEventObject<MouseEvent>, note: { id: string; start: number; length: number }): void => {
+    if (view.tool !== 'draw' || dragRef.current) return;
+    const stage = e.target.getStage();
+    const point = pointOf(e);
+    if (!stage || !point) return;
+    const rightEdge = LEFT + (note.start + note.length) * px - view.scrollX;
+    const multiSelected = studio.selection.size > 1 && studio.selection.has(note.id);
+    stage.container().style.cursor = !multiSelected && point.x >= rightEdge - RESIZE_ZONE ? 'ew-resize' : baseCursor;
+  };
+
+  /** 左键/单指按下音符的公共路径：选中 → 右缘 resize 或整体 move 拖拽。 */
+  const noteDownAction = (id: string, point: { x: number; y: number }, additive: boolean): void => {
+    const note = notes.find((item) => item.id === id);
+    if (!note) return;
+    let selected = studio.selection;
+    if (additive) {
+      const next = new Set(selected);
+      if (next.has(id) && next.size > 1) next.delete(id);
+      else next.add(id);
+      studio.setSelection(next);
+      selected = next;
+      if (!next.has(id)) return;
+    } else if (!selected.has(id)) {
+      studio.setSelection(new Set([id]));
+      selected = new Set([id]);
+      // 焦点转移到新音符：旧音符的歌词编辑面板随之关闭
+      if (studio.editing && studio.editing.id !== id) studio.setEditing(null);
+    }
+    const rightEdge = LEFT + (note.start + note.length) * px - view.scrollX;
+    if (point.x >= rightEdge - RESIZE_ZONE && selected.size === 1) {
+      const endTick = Math.max(note.start + 1, studio.snapFor(tickAt(point.x)));
+      const live: Drag = { kind: 'resize', id, endTick };
+      dragRef.current = live;
+      setDrag(live);
+      setDraft(new Map([[id, { start: note.start, length: endTick - note.start, midi: note.midi }]]));
+      return;
+    }
+    const live: Drag = { kind: 'move', ids: [...selected], anchor: id, anchorStart: note.start, anchorMidi: note.midi, grab: tickAt(point.x) - note.start, dx: 0, dy: 0, moved: false };
+    dragRef.current = live;
+    setDrag(live);
+    const base = new Map<string, Geom>();
+    for (const item of notes) if (selected.has(item.id)) base.set(item.id, { start: item.start, length: item.length, midi: item.midi });
+    setDraft(base);
+  };
+
+  /** 点击工具的音符操作菜单。菜单锚定指针位置并夹在画布内（右缘预留填词视图宽度 190）。 */
+  const openMenu = (noteId: string, point: { x: number; y: number }): void => {
+    setMenu({
+      x: Math.min(Math.max(8, point.x), size.w - 190),
+      y: Math.min(Math.max(GRID_TOP + 4, point.y), size.h - 150),
+      noteId,
+    });
+  };
+
+  const clearLongPress = (): void => {
+    if (longPress.current) {
+      window.clearTimeout(longPress.current.timer);
+      longPress.current = null;
+    }
+  };
+
+  const onNoteDown = (e: KonvaEventObject<MouseEvent>, id: string): void => {
+    e.cancelBubble = true;
+    const point = pointOf(e);
+    if (!point) return;
+    if (e.evt.button === 1) {
+      startPan(point, e);
+      return;
+    }
+    if (e.evt.button === 2) {
+      if (view.tool === 'tap') {
+        // 点击工具：右键 = 音符操作菜单（未选中先聚焦；已选中保留选区以操作整个选区）
+        if (!studio.selection.has(id)) studio.setSelection(new Set([id]));
+        openMenu(id, point);
+        return;
+      }
+      studio.removeNotes([id]);
+      dragRef.current = { kind: 'erase' };
+      return;
+    }
+    noteDownAction(id, point, e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
+  };
+
+  /** lane 区按下：命中可拖边界手柄（由手柄元素自身触发），落到空白处不做事。 */
+  const onLaneDown = (e: KonvaEventObject<MouseEvent>, segmentIndex: number, segmentStartTick: number, blockIndex: number): void => {
+    e.cancelBubble = true;
+    const point = pointOf(e);
+    if (!point) return;
+    laneDownAt(point, segmentIndex, segmentStartTick, blockIndex);
+  };
+
+  const laneDownAt = (point: { x: number; y: number }, segmentIndex: number, segmentStartTick: number, blockIndex: number): void => {
+    const item = studio.views.find((v) => v.segment.index === segmentIndex);
+    const left = item?.blocks[blockIndex];
+    const right = item?.blocks[blockIndex + 1];
+    const boundary = item?.boundaries[blockIndex];
+    if (!item || !left || !right || !boundary || boundary.locked) return;
+    // 抓住边界本身：按下记录指针相对边界的偏移（grab），按下不吸附不跳变；
+    // 拖动中边界 = clamp(指针 + grab)，指针超出可动范围时边界钉在极限，松手落点与高亮线一致
+    const pointerSec = tickToSec(Math.max(0, tickAt(point.x)) - segmentStartTick, doc.tempo, ppq);
+    const boundarySec = boundary.positionSec;
+    const live: Drag = { kind: 'phoneme', segmentIndex, blockIndex, sec: boundarySec, grab: boundarySec - pointerSec };
+    dragRef.current = live;
+    setDrag(live);
+  };
+
+  const onStageDown = (e: KonvaEventObject<MouseEvent>): void => {
+    const point = pointOf(e);
+    if (!point) return;
+    setMenu(null);
+    if (e.evt.button === 1 || e.evt.button === 2) {
+      startPan(point, e);
+      return;
+    }
+    stageDownAt(point, e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey, e.evt.ctrlKey || e.evt.metaKey);
+  };
+
+  /** 网格/标尺/状态带的空白按下（鼠标左键与触屏单指共用；右键/中键已在入口转为平移）。
+   * ctrlDrag：按住 Ctrl/Cmd 拖动 = 框选音符（追加选区），覆盖 tap 的平移与 draw 的画音符。 */
+  const stageDownAt = (point: { x: number; y: number }, additive: boolean, ctrlDrag = false): void => {
+    if (point.y >= size.h - LANE_H) {
+      // 音素 lane 空白点击：同样视为"非音符区域"，取消选中
+      if (studio.selection.size || studio.editing) {
+        studio.setSelection(new Set());
+        studio.setEditing(null);
+      }
+      return;
+    }
+    if (point.y < GRID_TOP) {
+      if (point.y <= RULER_H) {
+        // 标尺区点击 = seek（秒从时间轴 0 起，与段排程基准一致），按住拖动 scrub
+        studio.seek(tickToSec(Math.max(0, tickAt(point.x)), doc.tempo, ppq));
+        if (studio.selection.size || studio.editing) {
+          studio.setSelection(new Set());
+          studio.setEditing(null);
+        }
+        dragRef.current = { kind: 'scrub' };
+      } else {
+        studio.setSelection(new Set());
+        studio.setEditing(null);
+      }
+      return;
+    }
+    const raw = tickAt(point.x);
+    const midi = clampMidi(midiAt(point.y));
+    if (view.tool === 'draw' && !ctrlDrag) {
+      // 按下即创建（长度跟随最近 resize 过的音符，默认四分之一音符），按住拖动 = 移动刚画的音符；
+      // 时长调整只经音符右缘 resize（松手后进行）
+      const snapped = Math.max(0, studio.snapFor(raw));
+      const created = studio.createNote(snapped, midi);
+      const live: Drag = { kind: 'move', ids: [created.id], anchor: created.id, anchorStart: created.start, anchorMidi: created.midi, grab: raw - snapped, dx: 0, dy: 0, moved: false, drawnId: created.id };
+      dragRef.current = live;
+      setDrag(live);
+      setDraft(new Map([[created.id, { start: created.start, length: created.length, midi: created.midi }]]));
+      return;
+    }
+    if (view.tool === 'tap' && !ctrlDrag) {
+      // 点击工具：空白处拖拽 = 平移画布（库乐队心智）；按住 Ctrl/Cmd 拖动 = 框选
+      startPan(point);
+      return;
+    }
+    const live: Drag = { kind: 'marquee', fromTick: raw, fromMidi: midi, toTick: raw, toMidi: midi, additive };
+    dragRef.current = live;
+    setDrag(live);
+    if (!additive) {
+      studio.setSelection(new Set());
+      studio.setEditing(null);
+    }
+  };
+
+  const onStageMove = (e: KonvaEventObject<MouseEvent>): void => {
+    if (!dragRef.current) return;
+    const point = pointOf(e);
+    if (!point) return;
+    dragMoveAt(point);
+  };
+
+  /** 拖拽推进（鼠标 mousemove 与触屏 pointermove 共用；draft 更新，松手才提交）。 */
+  const dragMoveAt = (point: { x: number; y: number }): void => {
+    const current = dragRef.current;
+    if (!current) return;
+    const raw = tickAt(point.x);
+    if (current.kind === 'pan') {
+      clampScroll({ scrollX: current.baseScrollX - (point.x - current.startX), scrollY: current.baseScrollY - (point.y - current.startY) });
+      return;
+    }
+    if (current.kind === 'scrub') {
+      studio.seek(tickToSec(Math.max(0, tickAt(point.x)), doc.tempo, ppq));
+      return;
+    }
+    if (current.kind === 'erase') return;
+    if (current.kind === 'resize') {
+      const note = notes.find((item) => item.id === current.id);
+      if (!note) return;
+      const endTick = Math.max(note.start + 1, studio.snapFor(raw));
+      const next: Drag = { ...current, endTick };
+      dragRef.current = next;
+      setDraft(new Map([[current.id, { start: note.start, length: endTick - note.start, midi: note.midi }]]));
+      return;
+    }
+    if (current.kind === 'marquee') {
+      const next: Drag = { ...current, toTick: raw, toMidi: clampMidi(midiAt(point.y)) };
+      dragRef.current = next;
+      setDrag(next);
+      return;
+    }
+    if (current.kind === 'phoneme') {
+      const item = studio.views.find((v) => v.segment.index === current.segmentIndex);
+      const boundary = item?.boundaries[current.blockIndex];
+      if (!item || !boundary || boundary.locked) return;
+      const sec = Math.min(
+        Math.max(tickToSec(Math.max(0, raw) - item.segment.startTick, doc.tempo, ppq) + current.grab, boundary.minPositionSec),
+        boundary.maxPositionSec,
+      );
+      const next: Drag = { ...current, sec };
+      dragRef.current = next;
+      setDrag(next);
+      return;
+    }
+    const target = Math.max(0, studio.snapFor(raw - current.grab));
+    const dx = target - current.anchorStart;
+    const dy = clampMidi(midiAt(point.y)) - current.anchorMidi;
+    if (dx === current.dx && dy === current.dy) return;
+    const next: Drag = { ...current, dx, dy, moved: true };
+    dragRef.current = next;
+    setDraft((prev) => {
+      const moved = new Map<string, Geom>();
+      for (const [id, item] of prev) {
+        moved.set(id, { start: Math.max(0, item.start + (dx - current.dx)), length: item.length, midi: clampMidi(item.midi + (dy - current.dy)) });
+      }
+      return moved;
+    });
+  };
+
+  const onStageUp = (e: KonvaEventObject<MouseEvent>): void => {
+    dragUpAt(e);
+    setActivePianoKey(null);
+  };
+
+  /** 拖拽收尾提交（鼠标 mouseup 与触屏 pointerup 共用）。 */
+  const dragUpAt = (e: KonvaEventObject<MouseEvent | PointerEvent>): void => {
+    const current = dragRef.current;
+    dragRef.current = null;
+    setDrag(null);
+    setDraft(new Map());
+    if (current?.kind === 'pan' || current?.kind === 'erase') {
+      const stage = e.target.getStage();
+      if (stage) stage.container().style.cursor = baseCursor;
+    }
+    if (!current) return;
+    if (current.kind === 'pan' || current.kind === 'scrub' || current.kind === 'erase') return;
+    if (current.kind === 'move') {
+      const anchorSnap = visual.current.get(current.anchor);
+      if (anchorSnap) pushFlash({ kind: 'note', start: anchorSnap.start, length: anchorSnap.length, midi: anchorSnap.midi, tick: 0 });
+      if (current.moved) {
+        studio.patchNotes(new Set(current.ids), (note) => ({ ...note, start: Math.max(0, note.start + current.dx), midi: clampMidi(note.midi + current.dy) }));
+        if (current.dy) studio.audition(clampMidi(current.anchorMidi + current.dy));
+      }
+      return;
+    }
+    if (current.kind === 'resize') {
+      const snap = visual.current.get(current.id);
+      if (snap) pushFlash({ kind: 'note', start: snap.start, length: snap.length, midi: snap.midi, tick: 0 });
+      studio.resizeNote(current.id, current.endTick);
+      const stage = e.target.getStage();
+      if (stage) stage.container().style.cursor = baseCursor;
+      return;
+    }
+    if (current.kind === 'marquee') {
+      studio.selectBox(current.fromTick, current.toTick, current.fromMidi, current.toMidi, current.additive);
+      return;
+    }
+    if (current.kind === 'phoneme') {
+      studio.adjustPhonemeBoundary(current.segmentIndex, current.blockIndex, current.sec);
+      const item = studio.views.find((v) => v.segment.index === current.segmentIndex);
+      if (item) pushFlash({ kind: 'line', start: 0, length: 0, midi: 0, tick: offset(item.segment.startTick, current.sec) });
+      return;
+    }
+  };
+
+  /** 区域感知滚轮（FL 心智）：标尺/音素 lane 上 = 时间轴缩放；键位栏上 = 行高缩放；
+   * 网格上 Ctrl = 水平缩放、Alt = 垂直缩放、Shift = 横滚、默认 = 双轴滚动（缩放/滚动均走动画）。 */
+  const onWheel = (e: KonvaEventObject<WheelEvent>): void => {
+    e.evt.preventDefault();
+    const point = pointOf(e);
+    if (!point) return;
+    if (point.y <= RULER_H || point.y >= size.h - LANE_H) {
+      zoomHorizontal(point, e.evt.deltaY);
+      return;
+    }
+    if (point.x <= LEFT) {
+      zoomVertical(point, e.evt.deltaY);
+      return;
+    }
+    if (e.evt.ctrlKey || e.evt.metaKey) {
+      zoomHorizontal(point, e.evt.deltaY);
+      return;
+    }
+    if (e.evt.altKey) {
+      zoomVertical(point, e.evt.deltaY);
+      return;
+    }
+    studio.scrollBy(e.evt.shiftKey ? e.evt.deltaY : e.evt.deltaX, e.evt.shiftKey ? 0 : e.evt.deltaY);
+  };
+
+  // ── 触屏（pointer 事件，pointerType ≠ mouse）：单指复用 dragRef 与鼠标同一套提交路径；
+  // 键位栏/音素 lane 滑动视作滚轮（行高/时间缩放）；双指捏合同时缩放时间轴与行高；
+  // 点击工具下音符长按弹操作菜单。pointerdown preventDefault 阻断浏览器兼容鼠标事件
+  // 与页面手势（host 另有 touch-action: none）。 ──
+  const isTouchPointer = (e: KonvaEventObject<PointerEvent>): boolean => e.evt.pointerType !== 'mouse';
+
+  const pinchDist = (): number => {
+    const pts = [...activePointers.current.values()];
+    return pts.length >= 2 ? Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) : 0;
+  };
+
+  const pinchMid = (): { x: number; y: number } => {
+    const pts = [...activePointers.current.values()];
+    return { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+  };
+
+  /** 第二指落下：终止单指手势草稿（未提交直接丢弃）与长按，接管为捏合缩放。 */
+  const beginPinch = (point: { x: number; y: number }, pointerId: number): void => {
+    clearLongPress();
+    dragRef.current = null;
+    setDrag(null);
+    setDraft(new Map());
+    setActivePianoKey(null);
+    studio.noteOff();
+    activePointers.current.set(pointerId, point);
+    touchRef.current = { kind: 'pinch', dist: pinchDist() };
+  };
+
+  /** 触屏音符上单指按下：行为同鼠标左键；点击工具叠加长按菜单。 */
+  const onNotePointerDown = (e: KonvaEventObject<PointerEvent>, id: string): void => {
+    if (!isTouchPointer(e)) return;
+    e.cancelBubble = true;
+    e.evt.preventDefault();
+    const point = pointOf(e);
+    if (!point) return;
+    setMenu(null);
+    activePointers.current.set(e.evt.pointerId, point);
+    if (activePointers.current.size >= 2) {
+      beginPinch(point, e.evt.pointerId);
+      return;
+    }
+    hostRef.current?.focus();
+    noteDownAction(id, point, false);
+    if (view.tool === 'tap') {
+      clearLongPress();
+      longPress.current = {
+        timer: window.setTimeout(() => {
+          longPress.current = null;
+          // 长按成立：丢弃已建立的拖拽草稿，后续 move 不再拖动音符
+          dragRef.current = null;
+          setDrag(null);
+          setDraft(new Map());
+          openMenu(id, point);
+        }, LONG_PRESS_MS),
+        x: point.x,
+        y: point.y,
+        id,
+      };
+    }
+  };
+
+  /** 触屏 lane 手柄按下：与鼠标同一音素边界拖拽（cancelBubble 避免落进 lane 滑动手势）。 */
+  const onLanePointerDown = (e: KonvaEventObject<PointerEvent>, segmentIndex: number, segmentStartTick: number, blockIndex: number): void => {
+    if (!isTouchPointer(e)) return;
+    e.cancelBubble = true;
+    e.evt.preventDefault();
+    const point = pointOf(e);
+    if (!point) return;
+    setMenu(null);
+    activePointers.current.set(e.evt.pointerId, point);
+    if (activePointers.current.size >= 2) {
+      beginPinch(point, e.evt.pointerId);
+      return;
+    }
+    hostRef.current?.focus();
+    laneDownAt(point, segmentIndex, segmentStartTick, blockIndex);
+  };
+
+  const onStagePointerDown = (e: KonvaEventObject<PointerEvent>): void => {
+    if (!isTouchPointer(e)) return;
+    e.evt.preventDefault();
+    const point = pointOf(e);
+    if (!point) return;
+    setMenu(null);
+    activePointers.current.set(e.evt.pointerId, point);
+    if (activePointers.current.size >= 2) {
+      beginPinch(point, e.evt.pointerId);
+      return;
+    }
+    hostRef.current?.focus();
+    if (point.y < GRID_TOP) {
+      // 标尺/段状态带：保留现有 seek/scrub 语义（播放头相关本轮不动）
+      stageDownAt(point, false);
+      return;
+    }
+    if (point.x <= LEFT) {
+      // 键位栏：按下即持续发声直到抬指；滑动视作滚轮 = 行高缩放（发声取消）
+      const midi = clampMidi(midiAt(point.y));
+      touchRef.current = { kind: 'rows', lastY: point.y, startY: point.y, midi, moved: false };
+      setActivePianoKey(midi);
+      studio.noteOn(midi);
+      // window 层兜底画布外抬指（Konva stage 收不到）
+      window.addEventListener('pointerup', () => studio.noteOff(), { once: true });
+      return;
+    }
+    if (point.y >= size.h - LANE_H) {
+      // 音素 lane 空白：点按 = 取消选中（抬起判定），滑动视作滚轮 = 时间轴缩放
+      touchRef.current = { kind: 'time', lastX: point.x, startX: point.x, moved: false };
+      return;
+    }
+    stageDownAt(point, false);
+    // 长按空白（select 工具除外：按下即框选）= 丢弃平移/画音符草稿，转入框选（替换选区）
+    if (view.tool !== 'select') {
+      clearLongPress();
+      longPress.current = {
+        timer: window.setTimeout(() => {
+          longPress.current = null;
+          // draw 模式按下即已创建音符：长按转框选前回收它，不留意外残笔
+          const pending = dragRef.current;
+          if (pending?.kind === 'move' && pending.drawnId) studio.removeNotes([pending.drawnId]);
+          dragRef.current = null;
+          setDrag(null);
+          setDraft(new Map());
+          if (studio.selection.size || studio.editing) {
+            studio.setSelection(new Set());
+            studio.setEditing(null);
+          }
+          const fromTick = tickAt(point.x);
+          const fromMidi = clampMidi(midiAt(point.y));
+          const live: Drag = { kind: 'marquee', fromTick, fromMidi, toTick: fromTick, toMidi: fromMidi, additive: false };
+          dragRef.current = live;
+          setDrag(live);
+        }, LONG_PRESS_MS),
+        x: point.x,
+        y: point.y,
+        id: '',
+      };
+    }
+  };
+
+  const onStagePointerMove = (e: KonvaEventObject<PointerEvent>): void => {
+    if (!isTouchPointer(e)) return;
+    const point = pointOf(e);
+    if (!point) return;
+    if (activePointers.current.has(e.evt.pointerId)) activePointers.current.set(e.evt.pointerId, point);
+    if (longPress.current) {
+      const lp = longPress.current;
+      if (Math.hypot(point.x - lp.x, point.y - lp.y) > TOUCH_SLOP) clearLongPress();
+    }
+    const touch = touchRef.current;
+    if (touch?.kind === 'pinch') {
+      const dist = pinchDist();
+      if (dist >= PINCH_MIN_DIST) {
+        if (touch.dist >= PINCH_MIN_DIST) {
+          const factor = dist / touch.dist;
+          const mid = pinchMid();
+          // 捏合：时间轴与行高同因子缩放，锚点 = 两指中点下的内容
+          studio.zoomTime(factor, tickAt(mid.x), mid.x - LEFT);
+          studio.zoomRows(factor, midiAt(mid.y), mid.y - GRID_TOP);
+        }
+        touchRef.current = { kind: 'pinch', dist };
+      }
+      return;
+    }
+    if (touch?.kind === 'rows') {
+      const dy = point.y - touch.lastY;
+      const moved = touch.moved || Math.abs(point.y - touch.startY) > TOUCH_SLOP;
+      if (moved) {
+        if (dy !== 0) zoomVertical(point, dy);
+        setActivePianoKey(null);
+        studio.noteOff();
+      }
+      touchRef.current = { ...touch, lastY: point.y, moved };
+      return;
+    }
+    if (touch?.kind === 'time') {
+      const dx = point.x - touch.lastX;
+      const moved = touch.moved || Math.abs(point.x - touch.startX) > TOUCH_SLOP;
+      if (moved) {
+        if (dx !== 0) zoomHorizontal(point, dx);
+      }
+      touchRef.current = { ...touch, lastX: point.x, moved };
+      return;
+    }
+    if (touch) return;
+    dragMoveAt(point);
+  };
+
+  const onStagePointerUp = (e: KonvaEventObject<PointerEvent>): void => {
+    if (!isTouchPointer(e)) return;
+    const wasPinch = touchRef.current?.kind === 'pinch';
+    activePointers.current.delete(e.evt.pointerId);
+    clearLongPress();
+    if (activePointers.current.size >= 2) return;
+    if (activePointers.current.size === 1) {
+      // 捏合收指：剩一指不再派生新手势，等待最后一指抬起
+      touchRef.current = null;
+      return;
+    }
+    const touch = touchRef.current;
+    touchRef.current = null;
+    setActivePianoKey(null);
+    studio.noteOff();
+    if (touch?.kind === 'rows' && !touch.moved) {
+      // 点按试听已在按下时发声，抬指仅做失焦清理
+      if (studio.selection.size || studio.editing) {
+        studio.setSelection(new Set());
+        studio.setEditing(null);
+      }
+      return;
+    }
+    if (touch?.kind === 'time' && !touch.moved) {
+      if (studio.selection.size || studio.editing) {
+        studio.setSelection(new Set());
+        studio.setEditing(null);
+      }
+      return;
+    }
+    if (touch || wasPinch) return;
+    dragUpAt(e);
+  };
+
+  const onStagePointerCancel = (e: KonvaEventObject<PointerEvent>): void => {
+    if (!isTouchPointer(e)) return;
+    activePointers.current.delete(e.evt.pointerId);
+    clearLongPress();
+    touchRef.current = null;
+    dragRef.current = null;
+    setDrag(null);
+    setDraft(new Map());
+    setActivePianoKey(null);
+    studio.noteOff();
+  };
+
+  // ── 键盘快捷键：声明式注册（键位目录见 shortcuts.ts）──
+  // 画布层仅在焦点位于画布内时生效；ignoreInputs 让输入框 / 按钮等原生控件自行处理按键，
+  // 命中即 preventDefault + stopPropagation（浏览器原生行为在画布上失效）。
+  // 菜单打开时 NoteMenu 的独占 scope 会挂起本层（见下方渲染处）。
+  const shortcutActions: Record<CanvasShortcutId, () => void> = {
+    'transport.toggle': () => void studio.play(),
+    'transport.stop': () => studio.stop(),
+    'edit.undo': () => studio.undo(),
+    'edit.redo': () => studio.redo(),
+    'edit.selectAll': () => studio.setSelection(new Set(studio.notes.map((note) => note.id))),
+    'edit.delete': () => studio.removeSelection(),
+    'edit.escape': () => {
+      studio.setEditing(null);
+      studio.setSelection(new Set());
+    },
+    'edit.nudgeLeft': () => studio.nudgeSelection(-snapUnit(), 0),
+    'edit.nudgeRight': () => studio.nudgeSelection(snapUnit(), 0),
+    'edit.nudgeUp': () => studio.nudgeSelection(0, 1),
+    'edit.nudgeDown': () => studio.nudgeSelection(0, -1),
+    'edit.resizeLeft': () =>
+      studio.patchNotes(new Set(studio.selection), (note) => ({ ...note, length: Math.max(1, note.length - snapUnit()) })),
+    'edit.resizeRight': () =>
+      studio.patchNotes(new Set(studio.selection), (note) => ({ ...note, length: Math.max(1, note.length + snapUnit()) })),
+    'edit.merge': () => studio.mergeGroups(),
+    'edit.split': () => studio.splitGroups(),
+    'view.home': () => {
+      studio.stopViewAnim();
+      clampScroll({ scrollX: 0 });
+      studio.seek(0);
+    },
+    'view.end': () => {
+      studio.stopViewAnim();
+      clampScroll({ scrollX: spanTick * px });
+      studio.seek(studio.totalSeconds);
+    },
+    'view.pageUp': () => {
+      studio.stopViewAnim();
+      clampScroll({ scrollY: view.scrollY - gridH });
+    },
+    'view.pageDown': () => {
+      studio.stopViewAnim();
+      clampScroll({ scrollY: view.scrollY + gridH });
+    },
+    'view.zoomIn': () => studio.zoom(1),
+    'view.zoomOut': () => studio.zoom(-1),
+    'view.zoomReset': () => studio.resetZoom(),
+    'tool.cycle': () => studio.setView((prev) => ({ ...prev, tool: prev.tool === 'tap' ? 'draw' : prev.tool === 'draw' ? 'select' : 'tap' })),
+    'tool.cycleSnap': () => studio.cycleSnap(),
+  };
+
+  useHotkeys(
+    [
+      ...CANVAS_SHORTCUTS.map((spec) =>
+        defineHotkey({
+          hotkey: spec.hotkey,
+          callback: shortcutActions[spec.id],
+          options: canvasShortcutRowOptions(spec),
+        }),
+      ),
+      // 占位接管（尚无功能）：保存/查找/打印/收藏/源码/刷新/查找下一个——先让浏览器让路
+      ...RESERVED_HOTKEYS.map((hotkey) => defineHotkey({ hotkey, callback: () => {} })),
+    ],
+    { target: hostRef, ignoreInputs: true },
+  );
+
+  const editingBox = useMemo(() => {
+    const editing = studio.editing;
+    if (!editing) return null;
+    const note = notes.find((item) => item.id === editing.id);
+    if (!note) return null;
+    const rowTop = yOf(note.midi);
+    const inside = rowTop > GRID_TOP && rowTop < size.h - 60;
+    return {
+      left: Math.min(Math.max(LEFT, xOf(note.start)), size.w - 210),
+      top: inside ? Math.min(size.h - 74, rowTop + rowH + 3) : GRID_TOP + 3,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studio.editing, notes, px, rowH, view.scrollX, view.scrollY, size.w, size.h]);
+
+  const hint = noteHint(studio);
+  const shell: CSSProperties = {
+    position: 'relative',
+    flex: 1,
+    minHeight: 320,
+    background: 'var(--os-canvas, #12161c)',
+    overflow: 'hidden',
+    cursor: baseCursor,
+    outline: 'none',
+    touchAction: 'none',
+    userSelect: 'none',
+    WebkitUserSelect: 'none',
+    WebkitTouchCallout: 'none',
+    boxShadow: focused ? 'inset 0 0 0 1px rgba(34, 211, 238, 0.3)' : undefined,
+  };
+
+  return (
+    <div
+      ref={(el) => {
+        hostRef.current = el;
+        if (rollRef) rollRef.current = el;
+      }}
+      tabIndex={0}
+      style={shell}
+      onMouseDown={(e) => e.currentTarget.focus()}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    >
+      <Stage
+        width={size.w}
+        height={size.h}
+        onMouseDown={onStageDown}
+        onMouseMove={onStageMove}
+        onMouseUp={onStageUp}
+        onMouseLeave={onStageUp}
+        onWheel={onWheel}
+        onPointerDown={onStagePointerDown}
+        onPointerMove={onStagePointerMove}
+        onPointerUp={onStagePointerUp}
+        onPointerCancel={onStagePointerCancel}
+        onContextMenu={(e) => e.evt.preventDefault()}
+      >
+        <Layer listening={false}>
+          <Rect x={0} y={0} width={size.w} height={size.h} fill="#12161c" />
+          <Rect x={0} y={GRID_TOP} width={LEFT} height={gridH} fill="#0d1116" />
+          {rows.map((row) => (
+            <Rect key={`bg${row.midi}`} x={LEFT} y={row.y} width={size.w - LEFT} height={rowH} fill={row.black ? '#171c23' : '#1b212a'} />
+          ))}
+          <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={size.w - LEFT} clipHeight={size.h - GRID_TOP}>
+            {beats.map((beat) => (
+              <Line key={`beat${beat.tick}`} points={[xOf(beat.tick), GRID_TOP, xOf(beat.tick), size.h]} stroke={beat.bar ? '#343d4c' : '#232a34'} strokeWidth={beat.bar ? 1.5 : 1} />
+            ))}
+          </Group>
+        </Layer>
+
+        <Layer>
+          {notesShown.map((note) => {
+            const selected = studio.selection.has(note.id);
+            const muted = studio.dropped.has(note.id);
+            const unknown = !muted && studio.unknownNotes.has(note.id) && draft.size === 0;
+            const lyric = studio.syllableByNote.get(note.id)?.lyric ?? note.lyric.trim();
+            const width = Math.max(2, note.length * px - 1);
+            const pressed = (drag?.kind === 'move' || drag?.kind === 'resize') && draft.has(note.id);
+            const fill = muted ? '#39414c' : pressed ? (selected ? '#6cb8ff' : '#57a8f2') : selected ? '#4da3ff' : '#2f7fe0';
+            const stroke = unknown ? '#ff5a5a' : pressed ? '#eaf6ff' : selected ? '#cbe6ff' : '#0d1116';
+            const strokeWidth = unknown ? 2 : pressed ? 1.5 : 1;
+            const opacity = muted ? 0.5 : 1;
+            visual.current.set(note.id, { start: note.start, length: note.length, midi: note.midi, fill, opacity, stroke, strokeWidth });
+            return (
+              <AnimatedNote
+                key={note.id}
+                tx={xOf(note.start)}
+                ty={yOf(note.midi)}
+                animate={!viewChanged && !draft.has(note.id)}
+                entering={enterSet.has(note.id)}
+                onMouseDown={(e) => onNoteDown(e, note.id)}
+                onPointerDown={(e) => onNotePointerDown(e, note.id)}
+                onMouseMove={(e) => {
+                  if (dragRef.current) {
+                    if (dragRef.current.kind === 'erase') studio.removeNotes([note.id]);
+                    return;
+                  }
+                  updateNoteCursor(e, note);
+                }}
+                onMouseLeave={(e) => {
+                  if (dragRef.current) return;
+                  const stage = e.target.getStage();
+                  if (stage) stage.container().style.cursor = baseCursor;
+                }}
+                onDblClick={(e) => {
+                  e.cancelBubble = true;
+                  studio.setSelection(new Set([note.id]));
+                  studio.setEditing({ id: note.id, field: 'lyric' });
+                }}
+              >
+                <Rect
+                  x={0}
+                  y={1}
+                  width={width}
+                  height={Math.max(3, rowH - 2)}
+                  cornerRadius={2}
+                  fill={fill}
+                  opacity={opacity}
+                  stroke={stroke}
+                  strokeWidth={strokeWidth}
+                  shadowColor="rgba(34, 211, 238, 0.55)"
+                  shadowBlur={pressed ? 10 : 0}
+                />
+                {lyric && width > 26 && (
+                  <Text
+                    text={lyric}
+                    x={3}
+                    y={rowH / 2 - 7}
+                    width={width - 6}
+                    align="center"
+                    fontSize={11}
+                    fill={muted ? '#8b97a8' : '#f2f7ff'}
+                    fontFamily="system-ui, sans-serif"
+                    listening={false}
+                  />
+                )}
+              </AnimatedNote>
+            );
+          })}
+          {ghosts.map((g) => (
+            <GhostNote
+              key={g.key}
+              ghost={g}
+              xOf={xOf}
+              yOf={yOf}
+              px={px}
+              rowH={rowH}
+              onDone={() => setGhosts((items) => items.filter((item) => item.key !== g.key))}
+            />
+          ))}
+          {flashes.map((f) => (
+            <FlashMark
+              key={f.key}
+              flash={f}
+              xOf={xOf}
+              yOf={yOf}
+              px={px}
+              rowH={rowH}
+              gridBottom={size.h - LANE_H}
+              onDone={() => setFlashes((items) => items.filter((item) => item.key !== f.key))}
+            />
+          ))}
+        </Layer>
+
+        {/* 键位栏 + 标尺 + 段状态带 + 底部音素编辑 lane（默认吃事件：琴键与边界手柄可点） */}
+        <Layer>
+          <Rect x={0} y={0} width={size.w} height={RULER_H} fill="#0d1116" />
+          <Rect x={0} y={RULER_H} width={LEFT} height={SEG_H} fill="#0d1116" />
+          <Rect x={0} y={size.h - LANE_H} width={size.w} height={LANE_H} fill="#0d1116" />
+          {rows.map((row) => (
+            <Group key={`key${row.midi}`}>
+              <Rect
+                x={0}
+                y={row.y}
+                width={LEFT}
+                height={rowH}
+                fill={activePianoKey === row.midi ? (row.black ? '#31465e' : '#9fc7ee') : row.black ? '#0a0d11' : '#e8ecf2'}
+                stroke="#232a34"
+                onMouseDown={(e) => {
+                  e.cancelBubble = true;
+                  if (e.evt.button === 0) {
+                    setActivePianoKey(row.midi);
+                    studio.noteOn(row.midi);
+                    // 持续发声直到松开：window 层兜底画布外松手（Stage mouseup 收不到）
+                    window.addEventListener('mouseup', () => {
+                      studio.noteOff();
+                      setActivePianoKey(null);
+                    }, { once: true });
+                    if (studio.selection.size || studio.editing) {
+                      studio.setSelection(new Set());
+                      studio.setEditing(null);
+                    }
+                  } else {
+                    const point = pointOf(e);
+                    if (point) startPan(point, e);
+                  }
+                }}
+              />
+              {row.midi % 12 === 0 && (
+                <Text text={`C${Math.floor(row.midi / 12) - 1}`} x={5} y={row.y + rowH / 2 - 5} fontSize={9} fill={row.black ? '#b7c2d0' : '#1d2633'} fontFamily="ui-monospace, monospace" />
+              )}
+            </Group>
+          ))}
+          <Group clipX={LEFT} clipY={0} clipWidth={size.w - LEFT} clipHeight={RULER_H}>
+            {beats.map((beat) => (
+              <Group key={`tick${beat.tick}`}>
+                <Line points={[xOf(beat.tick), 3, xOf(beat.tick), RULER_H]} stroke={beat.bar ? '#5c6a80' : '#333c49'} />
+                {beat.label && <Text text={`${Math.round(beat.tick / ppq / 4) + 1}`} x={xOf(beat.tick) + 3} y={4} fontSize={10} fill="#6b7688" fontFamily="ui-monospace, monospace" />}
+              </Group>
+            ))}
+          </Group>
+          <Line points={[LEFT, RULER_H, size.w, RULER_H]} stroke="#2b3340" />
+          <Line points={[LEFT, GRID_TOP, size.w, GRID_TOP]} stroke="#3a4457" />
+          <Line points={[LEFT, size.h - LANE_H, size.w, size.h - LANE_H]} stroke="#3d4757" />
+          <Text text="音素时长" x={6} y={size.h - LANE_H / 2 - 6} fontSize={9} fill="#8b97a8" fontFamily="ui-monospace, monospace" listening={false} />
+          {studio.views.map((item) => {
+            const from = Math.max(LEFT, xOf(item.segment.startTick));
+            const to = Math.min(size.w, xOf(item.segment.endTick));
+            if (to <= LEFT || from >= size.w) return null;
+            return (
+              <Rect
+                key={`seg${item.segment.index}`}
+                x={from}
+                y={RULER_H + 1}
+                width={Math.max(2, to - from)}
+                height={SEG_H - 2}
+                fill={STATUS_FILL[item.status] ?? STATUS_FILL.idle}
+                opacity={item.status === 'idle' ? 0.55 : 0.95}
+              />
+            );
+          })}
+          {!studio.resolverReady && notes.some((note) => note.lyric.trim() !== '' && !note.syllable) && (
+            <Text text="词典未就绪：无显式音素的歌词待声库加载" x={LEFT + 6} y={size.h - LANE_H + 8} fontSize={10} fill="#5d6776" fontFamily="system-ui, sans-serif" listening={false} />
+          )}
+          {phonemeCells.map((cell, i) => {
+            const from = xOf(cell.from);
+            const width = (cell.to - cell.from) * px;
+            if (from + width < LEFT || from > size.w) return null;
+            const y = size.h - LANE_H + 2;
+            const rest = cell.block.rest;
+            const unknown = cell.block.unknown;
+            return (
+              <Group key={`phon${i}`}>
+                <Rect
+                  x={from}
+                  y={y}
+                  width={Math.max(1, width)}
+                  height={LANE_H - 6}
+                  fill={unknown ? PHONEME_COLOR.unknown : rest ? PHONEME_COLOR.rest : cell.dragging ? PHONEME_COLOR.voiceDragging : PHONEME_COLOR.voice}
+                  stroke={unknown ? PHONEME_COLOR.borderUnknown : rest ? PHONEME_COLOR.borderRest : cell.dragging ? PHONEME_COLOR.borderDragging : PHONEME_COLOR.border}
+                  strokeWidth={cell.dragging ? 1.5 : 1.25}
+                  dash={rest ? [3, 2] : undefined}
+                  listening={false}
+                />
+                {width > 24 && (
+                  <Text
+                    text={cell.block.token.replace(/^[a-z]+\//, '')}
+                    x={from + 2}
+                    y={y + 2}
+                    fontSize={10}
+                    fill={unknown ? PHONEME_COLOR.textUnknown : rest ? PHONEME_COLOR.textRest : PHONEME_COLOR.text}
+                    fontFamily="ui-monospace, monospace"
+                    listening={false}
+                  />
+                )}
+              </Group>
+            );
+          })}
+          {/* 拖动中的边界高亮线 + 手柄悬停提示线 */}
+          {draggingBoundary !== null && (
+            <Rect x={xOf(draggingBoundary) - 1} y={size.h - LANE_H} width={2} height={LANE_H} fill={PHONEME_COLOR.activeLine} listening={false} />
+          )}
+          {!drag && hoverHandleTick !== null && (
+            <Rect x={xOf(hoverHandleTick) - 1} y={size.h - LANE_H} width={2} height={LANE_H} fill={PHONEME_COLOR.hoverLine} listening={false} />
+          )}
+          {/* 可拖共享边界手柄：非 locked 相邻块之间（拖拽只做两音素间的时长转移） */}
+          {studio.views.map((item) =>
+            item.blocks.flatMap((block, i) => {
+              const right = item.blocks[i + 1];
+              const boundary = item.boundaries[i];
+              if (!right || block.locked || right.locked || !boundary || boundary.locked) return [];
+              const boundaryTick = offset(item.segment.startTick, boundary.positionSec);
+              const x = xOf(boundaryTick);
+              if (x < LEFT - 2 || x > size.w + 2) return [];
+              return [
+                <Rect
+                  key={`handle${item.segment.index}-${i}`}
+                  x={x - HANDLE_ZONE / 2}
+                  y={size.h - LANE_H + 1}
+                  width={HANDLE_ZONE}
+                  height={LANE_H - 2}
+                  fill="transparent"
+                  onMouseEnter={(e) => {
+                    e.cancelBubble = true;
+                    if (dragRef.current) return;
+                    setHoverHandleTick(boundaryTick);
+                    const stage = e.target.getStage();
+                    if (stage) stage.container().style.cursor = 'col-resize';
+                  }}
+                  onMouseLeave={(e) => {
+                    setHoverHandleTick(null);
+                    const stage = e.target.getStage();
+                    if (stage) stage.container().style.cursor = baseCursor;
+                  }}
+                  onMouseDown={(e) => onLaneDown(e, item.segment.index, item.segment.startTick, i)}
+                  onPointerDown={(e) => onLanePointerDown(e, item.segment.index, item.segment.startTick, i)}
+                />,
+              ];
+            }),
+          )}
+        </Layer>
+
+        {drag?.kind === 'marquee' && (
+          <Layer listening={false}>
+            {/* 框选进行中：全画布压暗提示；选框置顶并归属网格区剪裁（置顶 overlay 惯例） */}
+            <Rect x={0} y={0} width={size.w} height={size.h} fill="rgba(0, 0, 0, 0.3)" />
+            <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={size.w - LEFT} clipHeight={Math.max(0, size.h - GRID_TOP - LANE_H)}>
+              <Rect
+                x={Math.min(xOf(drag.fromTick), xOf(drag.toTick))}
+                y={Math.min(yOf(drag.fromMidi), yOf(drag.toMidi))}
+                width={Math.abs(drag.toTick - drag.fromTick) * px}
+                height={Math.abs(drag.toMidi - drag.fromMidi) * rowH + rowH}
+                fill="rgba(77,163,255,0.14)"
+                stroke="#4da3ff"
+                dash={[4, 3]}
+              />
+            </Group>
+          </Layer>
+        )}
+
+        <Layer listening={false}>
+          {/* 播放头归属内容列：缩放动画逐帧改写 scrollX/px，xOf 漂移越界时剪裁在键位栏之外 */}
+          <Group clipX={LEFT} clipY={0} clipWidth={size.w - LEFT} clipHeight={size.h}>
+            <Line points={[xOf(playheadTick), 0, xOf(playheadTick), size.h]} stroke="#ffd166" strokeWidth={1.5} />
+            <Circle x={xOf(playheadTick)} y={RULER_H / 2} radius={4} fill="#ffd166" />
+          </Group>
+        </Layer>
+      </Stage>
+
+      {editingBox && studio.editing && <LyricEditor studio={studio} left={editingBox.left} top={editingBox.top} refocus={() => hostRef.current?.focus()} />}
+      {menu && (
+        <HotkeysProvider scope={MENU_SCOPE} exclusive>
+          <NoteMenu studio={studio} menu={menu} onClose={() => setMenu(null)} />
+        </HotkeysProvider>
+      )}
+      {hint && (
+        <div style={{ position: 'absolute', right: 12, top: 3, fontSize: 11, color: studio.dropped.size ? '#e8a19c' : '#8b97a8', fontFamily: 'system-ui, sans-serif', pointerEvents: 'none' }}>
+          {hint}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function noteHint(studio: Studio): string {
+  const parts: string[] = [];
+  if (studio.dropped.size) parts.push(`${studio.dropped.size} 个音符因重叠不发音（灰显）`);
+  if (studio.unknownLyrics.length) parts.push(`词典未命中：${studio.unknownLyrics.slice(0, 10).join(' ')}`);
+  if (!studio.dropped.size && !studio.unknownLyrics.length && studio.selection.size) parts.push(`已选 ${studio.selection.size} 个音符`);
+  return parts.join(' · ');
+}
+
+/** 音符容器：位置交给 Konva tween —— React props 给目标值，effect 在 paint 前把节点
+ * 回退到旧位置再滑向新位置；拖拽（draft 覆盖）与视图变换传 animate=false 即时落位。
+ * entering（真正新增，非虚拟化滚入）做一次淡入。 */
+function AnimatedNote({
+  tx,
+  ty,
+  animate,
+  entering,
+  onMouseDown,
+  onPointerDown,
+  onMouseMove,
+  onMouseLeave,
+  onDblClick,
+  children,
+}: {
+  tx: number;
+  ty: number;
+  animate: boolean;
+  entering: boolean;
+  onMouseDown: (e: KonvaEventObject<MouseEvent>) => void;
+  onPointerDown: (e: KonvaEventObject<PointerEvent>) => void;
+  onMouseMove: (e: KonvaEventObject<MouseEvent>) => void;
+  onMouseLeave: (e: KonvaEventObject<MouseEvent>) => void;
+  onDblClick: (e: KonvaEventObject<MouseEvent>) => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<Konva.Group | null>(null);
+  const pos = useRef<{ x: number; y: number } | null>(null);
+  const tween = useRef<Konva.Tween | null>(null);
+
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const last = pos.current;
+    pos.current = { x: tx, y: ty };
+    if (!last) {
+      node.position({ x: tx, y: ty });
+      return;
+    }
+    if (last.x === tx && last.y === ty) return;
+    tween.current?.destroy();
+    if (!animate) {
+      node.position({ x: tx, y: ty });
+      return;
+    }
+    node.position(last);
+    tween.current = node.to({ x: tx, y: ty, duration: ANIM_MOVE, easing: EASE_OUT });
+  }, [tx, ty, animate]);
+
+  // 入场淡入独立槽位且仅挂载期运行：与位移 tween 共用 destroy 会把 opacity 卡在 0（音符隐形但可命中）
+  useLayoutEffect(() => {
+    if (!entering) return;
+    const node = ref.current;
+    if (!node) return;
+    node.opacity(0);
+    const fade = node.to({ opacity: 1, duration: ANIM_FADE, easing: EASE_OUT });
+    return () => fade.destroy();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(
+    () => () => {
+      tween.current?.destroy();
+    },
+    [],
+  );
+
+  return (
+    <Group ref={ref} x={tx} y={ty} onMouseDown={onMouseDown} onPointerDown={onPointerDown} onMouseMove={onMouseMove} onMouseLeave={onMouseLeave} onDblClick={onDblClick}>
+      {children}
+    </Group>
+  );
+}
+
+/** 点击工具的音符操作菜单（画布内 DOM 浮层）：作用于选区——长按/右键的音符未选中时已先聚焦。 */
+function NoteMenu({
+  studio,
+  menu,
+  onClose,
+}: {
+  studio: Studio;
+  menu: { x: number; y: number; noteId: string };
+  onClose: () => void;
+}) {
+  const multi = studio.selection.size > 1 && studio.selection.has(menu.noteId);
+  const [filling, setFilling] = useState(false);
+  const [fillText, setFillText] = useState('');
+  const fillRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (filling) fillRef.current?.focus();
+  }, [filling]);
+
+  // 菜单层独占键盘（外层画布 scope 挂起）：Esc 关闭菜单；输入框中同样生效。
+  useHotkey('Escape', onClose);
+
+  const item: CSSProperties = {
+    padding: '7px 10px',
+    fontSize: 13,
+    textAlign: 'left',
+    background: 'transparent',
+    color: '#e6edf6',
+    border: 'none',
+    borderRadius: 5,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  };
+  const box: CSSProperties = {
+    position: 'absolute',
+    left: menu.x,
+    top: menu.y,
+    zIndex: 10,
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 138,
+    padding: 4,
+    gap: 2,
+    background: 'rgba(18,22,28,0.96)',
+    border: '1px solid #3a4457',
+    borderRadius: 8,
+    boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+  };
+  const run = (action: () => void): void => {
+    action();
+    onClose();
+  };
+
+  const applyFill = (): void => {
+    if (fillText.trim()) studio.fillLyrics(multi ? studio.selection : new Set([menu.noteId]), fillText);
+    onClose();
+  };
+
+  if (filling) {
+    return (
+      <div
+        style={{ ...box, minWidth: 176 }}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <input
+          ref={fillRef}
+          value={fillText}
+          maxLength={200}
+          placeholder="你 好 世 界"
+          onChange={(e) => setFillText(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') applyFill();
+            else if (e.key === 'Escape') onClose();
+          }}
+          style={{ padding: '5px 8px', fontSize: 13, background: '#1b212a', color: '#e6edf6', border: '1px solid #3a4457', borderRadius: 3, outline: 'none', minWidth: 0 }}
+        />
+        <div style={{ fontSize: 10, color: '#6b7688', padding: '2px 4px', whiteSpace: 'normal' }}>
+          空格分段 · 按时间顺序填入 {multi ? studio.selection.size : 1} 个音符 · 回车确认 / Esc 取消
+        </div>
+        <div style={{ display: 'flex', gap: 4 }}>
+          <button style={{ ...item, flex: 1, textAlign: 'center', background: '#2a5d43' }} onClick={applyFill}>填入</button>
+          <button style={{ ...item, flex: 1, textAlign: 'center', background: '#232a34', color: '#9fb0c4' }} onClick={onClose}>取消</button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={box}
+      onMouseDown={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      {studio.selection.size <= 1 && (
+        <button
+          style={item}
+          onClick={() => run(() => {
+            studio.setSelection(new Set([menu.noteId]));
+            studio.setEditing({ id: menu.noteId, field: 'lyric' });
+          })}
+        >
+          编辑歌词
+        </button>
+      )}
+      <button style={item} onClick={() => setFilling(true)}>填入歌词</button>
+      <button style={item} onClick={() => run(() => (multi ? studio.removeSelection() : studio.removeNotes([menu.noteId])))}>
+        删除{multi ? `（${studio.selection.size}）` : ''}
+      </button>
+      <button style={item} onClick={() => run(() => studio.splitGroups())}>拆分</button>
+      {multi && <button style={item} onClick={() => run(() => studio.mergeGroups())}>合并拖音</button>}
+      <button
+        style={item}
+        onClick={() => run(() => { void studio.predictPhonemes(multi ? [...studio.selection] : [menu.noteId]); })}
+      >
+        音素时长预测
+      </button>
+    </div>
+  );
+}
+
+/** 删除退场残影：淡出后自摘。 */
+function GhostNote({
+  ghost,
+  xOf,
+  yOf,
+  px,
+  rowH,
+  onDone,
+}: {
+  ghost: GhostNoteModel;
+  xOf: (tick: number) => number;
+  yOf: (midi: number) => number;
+  px: number;
+  rowH: number;
+  onDone: () => void;
+}) {
+  const ref = useRef<Konva.Rect | null>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const tween = node.to({ opacity: 0, duration: ANIM_FADE, easing: EASE_OUT, onFinish: onDone });
+    return () => {
+      tween.destroy();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <Rect
+      ref={ref}
+      x={xOf(ghost.start)}
+      y={yOf(ghost.midi) + 1}
+      width={Math.max(2, ghost.length * px - 1)}
+      height={Math.max(3, rowH - 2)}
+      cornerRadius={2}
+      fill={ghost.fill}
+      opacity={ghost.opacity}
+      stroke={ghost.stroke}
+      strokeWidth={ghost.strokeWidth}
+      listening={false}
+    />
+  );
+}
+
+/** 编辑反馈闪光：音符松手闪描边、音素边界提交闪青线，透明度衰减后自摘。 */
+function FlashMark({
+  flash,
+  xOf,
+  yOf,
+  px,
+  rowH,
+  gridBottom,
+  onDone,
+}: {
+  flash: FlashModel;
+  xOf: (tick: number) => number;
+  yOf: (midi: number) => number;
+  px: number;
+  rowH: number;
+  gridBottom: number;
+  onDone: () => void;
+}) {
+  const ref = useRef<Konva.Rect | null>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const tween = node.to({ opacity: 0, duration: ANIM_FLASH, easing: EASE_OUT, onFinish: onDone });
+    return () => {
+      tween.destroy();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (flash.kind === 'note') {
+    return (
+      <Rect
+        ref={ref}
+        x={xOf(flash.start)}
+        y={yOf(flash.midi) + 1}
+        width={Math.max(2, flash.length * px - 1)}
+        height={Math.max(3, rowH - 2)}
+        cornerRadius={2}
+        stroke="#dff3ff"
+        strokeWidth={2}
+        listening={false}
+      />
+    );
+  }
+  return <Rect ref={ref} x={xOf(flash.tick) - 1} y={gridBottom} width={2} height={LANE_H} fill={PHONEME_COLOR.activeLine} listening={false} />;
+}
+
+/** 歌词 + 拼音覆写（DOM 覆盖层：中文输入法与候选词需要真实 input）。 */
+function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: number; top: number; refocus: () => void }) {
+  const editing = studio.editing;
+  const note = editing ? studio.notes.find((item) => item.id === editing.id) : undefined;
+  const [lyric, setLyric] = useState(note?.lyric ?? '');
+  const [pinyin, setPinyin] = useState(note?.pinyin ?? '');
+  const lastId = useRef<string | null>(null);
+  const lyricRef = useRef<HTMLInputElement | null>(null);
+  const pinyinRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (lastId.current === editing?.id) return;
+    lastId.current = editing?.id ?? null;
+    setLyric(note?.lyric ?? '');
+    setPinyin(note?.pinyin ?? '');
+  }, [editing?.id, note?.lyric, note?.pinyin]);
+
+  // 哪个框在待输入由 editing.field 决定；回车移动到相邻音符，Tab 切到拼音覆写
+  useEffect(() => {
+    if (!editing) return;
+    if (editing.field === 'pinyin') pinyinRef.current?.focus();
+    else lyricRef.current?.focus();
+  }, [editing?.id, editing?.field]);
+
+  if (!editing || !note) return null;
+  const candidates = studio.candidatesOf(lyric).filter((item) => item && item !== pinyin).slice(0, 6);
+  const unknown = studio.syllableByNote.get(note.id)?.unknown;
+
+  const save = (backwards = false): void => {
+    if (lyric !== note.lyric) {
+      studio.patchText(note.id, lyric, pinyin !== note.pinyin ? pinyin : undefined);
+    } else if (pinyin !== note.pinyin) {
+      studio.patchPinyin(note.id, pinyin);
+    }
+    studio.advanceEditing(note.id, backwards);
+  };
+
+  const field: CSSProperties = { width: 58, padding: '2px 4px', fontSize: 13, background: '#1b212a', color: '#e6edf6', border: `1px solid ${unknown ? '#8a4340' : '#3a4457'}`, borderRadius: 3 };
+  const caption: CSSProperties = { fontSize: 9, color: '#6b7688', textAlign: 'center', marginTop: 2 };
+
+  return (
+    <div
+      data-lyric-editor
+      style={{ position: 'absolute', left, top, zIndex: 4, display: 'flex', gap: 6, alignItems: 'flex-start', background: 'rgba(18,22,28,0.94)', padding: 6, borderRadius: 4, boxShadow: '0 4px 14px rgba(0,0,0,0.45)' }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <div>
+        <input
+          ref={lyricRef}
+          value={lyric}
+          maxLength={64}
+          placeholder="字/音节"
+          onChange={(e) => setLyric(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') save(e.shiftKey);
+            else if (e.key === 'Tab') {
+              e.preventDefault();
+              pinyinRef.current?.focus();
+            } else if (e.key === 'Escape') {
+              studio.setEditing(null);
+              refocus();
+            }
+          }}
+          style={{ ...field, textAlign: 'center', width: 44 }}
+        />
+        <div style={caption}>歌词</div>
+      </div>
+      <div>
+        <input
+          ref={pinyinRef}
+          value={pinyin}
+          placeholder="ni"
+          onChange={(e) => setPinyin(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') save(e.shiftKey);
+            else if (e.key === 'Tab' && e.shiftKey) {
+              e.preventDefault();
+              lyricRef.current?.focus();
+            } else if (e.key === 'Escape') {
+              studio.setEditing(null);
+              refocus();
+            }
+          }}
+          style={{ ...field, fontFamily: 'ui-monospace, monospace' }}
+        />
+        <div style={caption}>{unknown ? '未解析 · 必填覆写' : '发音覆写'}</div>
+      </div>
+      {candidates.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          {candidates.map((item) => (
+            <button
+              key={item}
+              onClick={() => {
+                setPinyin(item);
+                studio.patchPinyin(note.id, item);
+              }}
+              style={{ fontSize: 11, padding: '1px 5px', background: '#232a34', color: '#9fb0c4', border: '1px solid #3a4457', borderRadius: 3, cursor: 'pointer' }}
+            >
+              {item}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

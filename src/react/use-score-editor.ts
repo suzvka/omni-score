@@ -1,0 +1,1790 @@
+/**
+ * 钢琴窗测试台的状态编排（文档 + 历史 + 视图 + 选段 + 渲染缓存 + 播放）。
+ *
+ * 三条主线：
+ * ① 编辑：StudioDoc 快照式历史（undo/redo），选中集独立于文档；
+ * ② 切段缓存：整棵时间轴解析一次 → 段 → 每段渲染状态 → 指纹。指纹命中即复用波形，
+ *    所以「反复听同一选区且路径上没改音符」不会重新送 GPU（已敲定的缓存口径），
+ *    换选区也不会让缓存失效（段边界与选区无关）；缓存只在当前页面实例的内存里，
+ *    刷新、离开页面或退出标签页后重进都必须重新渲染（音频不落盘）。
+ * ③ 播放：段按整轴绝对秒排进 AudioContext，播放头由 ctx.currentTime 推导，
+ *    只渲染选区内的段也不影响音画对齐（未就绪的段就是静音空洞）。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  addNotes,
+  deleteNotes,
+  mapNotes,
+  mergeSelection,
+  resizeNote as resizeNoteOp,
+  fillLyrics as fillLyricsDoc,
+  setLyric,
+  setPinyin,
+  setTempo as setTempoDoc,
+  shiftNotes,
+  splitSelection,
+  applyAutomationDurations,
+  applySyllableUnits,
+  setUserBoundaryOffsets,
+  type SyllableUnitInput,
+} from '../core/doc-ops';
+import {
+  curveGridLength,
+  ensureCurve as ensureCurveDoc,
+  paintCurve as paintCurveDoc,
+  paintCurveLine as paintCurveLineDoc,
+  removeCurve as removeCurveDoc,
+  resizeCurveGrid as resizeCurveGridDoc,
+  setCurveStep as setCurveStepDoc,
+  setCurveValue as setCurveValueDoc,
+  setCurveValueAtTick as setCurveValueAtTickDoc,
+  setCurveValues as setCurveValuesDoc,
+  type CurvePoint,
+} from '../core/curves';
+import {
+  addAudioClip,
+  audioClipEndTick,
+  audioClipStartSec,
+  moveAudioClip as moveAudioClipDoc,
+  patchAudioClip as patchAudioClipDoc,
+  removeAudioClip as removeAudioClipDoc,
+  splitAudioClip as splitAudioClipDoc,
+  trimAudioClip as trimAudioClipDoc,
+  type AudioClipPatch,
+} from '../core/audio';
+import {
+  addTrack as addTrackDoc,
+  findVocalTrack,
+  moveTrack as moveTrackDoc,
+  removeTrack as removeTrackDoc,
+  renameTrack as renameTrackDoc,
+  suggestTrackName,
+} from '../core/tracks';
+import { DEFAULT_NOTE_LYRIC, makeNote, playbackWindow, resolveTimeline, secToTick, snapTick, splitSegments } from '../core/timeline';
+import {
+  buildSegmentPayloadDetailed,
+  groupViews,
+  phonemeBlocks,
+  type GroupView,
+  type PhonemeBlock,
+  type PhonemeBoundaryView,
+  type SegmentPayload,
+  type SyllableResolver,
+} from '../core/segment';
+import { defaultFingerprint } from '../core/fingerprint';
+import { RenderQueue, type QueueItem } from './render-queue';
+import { downloadBlob, encodeWav, getStudioPlayer, stamp, type PlayableClip } from './audio-engine';
+import {
+  decodeAudioFile,
+  getAudioAsset,
+  getAudioAssetsVersion,
+  subscribeAudioAssets,
+} from './audio-assets';
+import { importToDoc, importTracksToDoc, writeDocMidi, type MidiImport } from '../core/midi';
+import {
+  DEFAULT_REST_SPLIT,
+  defaultCurveStep,
+  emptyAudioTrack,
+  emptyCurves,
+  emptyDoc,
+  emptyVocalTrack,
+  type AudioTrack,
+  type ResolvedTimeline,
+  type Segment,
+  type StudioDoc,
+  type StudioNote,
+  type StudioTrack,
+  type Syllable,
+  type VocalCurves,
+  type VocalTrack,
+} from '../core/types';
+import type { EditorBackend, RenderStageEvent, UseScoreEditorOptions, VoicePrepStatus } from './types';
+
+/** 工具：tap = 点击（选中/菜单/拖画布，库乐队心智，触屏友好，默认）；select = 框选；draw = 拖画音符。 */
+export type Tool = 'tap' | 'select' | 'draw';
+export type SegmentStatus = 'idle' | 'queued' | 'rendering' | 'ready' | 'failed';
+
+export interface ViewState {
+  pxPerTick: number;
+  rowHeight: number;
+  scrollX: number;
+  scrollY: number;
+  /** 吸附分母（每拍 1/分母），0 = 关闭吸附。 */
+  snap: number;
+  tool: Tool;
+}
+
+export interface SegmentResult {
+  samples: Float32Array;
+  sampleRate: number;
+}
+
+export interface SegmentView {
+  segment: Segment;
+  /** 段的中立契约载荷（音节/成员/有效音素时长/边距/曲线）。 */
+  payload: SegmentPayload;
+  fingerprint: string;
+  status: SegmentStatus;
+  audio: SegmentResult | null;
+  /** UI 派生视图：组时轴表现（groupViews 从 segment + payload 推导）。 */
+  groups: GroupView[];
+  /** UI 派生视图：逐音素时长条（phonemeBlocks 从 groups + effective 推导）。 */
+  blocks: PhonemeBlock[];
+  /** UI 派生视图：逐边界元数据（三层规划器产出，拖拽预览/提交共用）。 */
+  boundaries: PhonemeBoundaryView[];
+}
+
+/** 队列任务：键 = 段指纹，排序依据 = 段起点；view 快照随任务走（执行时不再回头查表）。 */
+interface RenderTask extends QueueItem {
+  index: number;
+  view: SegmentView;
+}
+
+const MAX_TICK = 1 << 26;
+const SNAPS = [0, 1, 2, 4, 8, 16, 32];
+/** 编辑后空闲多久开始预渲染（ms）：太短会被连续编辑反复打断，太长等于没预热。 */
+const PREWARM_DEBOUNCE_MS = 1000;
+/** 播放中同步播放头给队列的节流间隔（ms）：并发档位按剩余时间重算，不必逐帧。 */
+const CURSOR_SYNC_MS = 500;
+/** 视图动画（useStudio 内 rAF）：指数逼近时间常量与兜底时长；连续滚轮手势可中途改目标。 */
+const VIEW_TAU_SEC = 0.055;
+const VIEW_MAX_SEC = 0.4;
+const DEFAULT_PX_PER_TICK = 0.25;
+
+/** 时间轴缩放动画轴：锚定内容 tick 在动画期间保持屏幕 x（scrollX = anchorTick·cur − offsetLeft）。 */
+interface TimeZoomAnim {
+  target: number;
+  cur: number;
+  anchorTick: number;
+  offsetLeft: number;
+  /** scrollX 上限基准（tick）：键盘/工具栏收敛在内容末尾；滚轮路径不设上限（null，与原语义一致）。 */
+  spanMax: number | null;
+}
+
+/** 行高缩放动画轴：锚定内容 midi 在动画期间保持屏幕 y。 */
+interface RowZoomAnim {
+  target: number;
+  cur: number;
+  anchorMidi: number;
+  offsetTop: number;
+}
+
+/** 滚动动画轴（水平/垂直同构）：目标位置按滚轮事件累积，rAF 逼近；每帧按当前视口 clamp。 */
+interface ScrollAxisAnim {
+  target: number;
+  cur: number;
+}
+
+interface ViewAnimState {
+  raf: number;
+  last: number;
+  startedAt: number;
+  time: TimeZoomAnim | null;
+  rows: RowZoomAnim | null;
+  scrollX: ScrollAxisAnim | null;
+  scrollY: ScrollAxisAnim | null;
+}
+
+/** 指数逼近：快进慢收的连续缩放/滚动手感；收敛阈值按相对量取，终值精确落到 target。 */
+function approachView(cur: number, target: number, dt: number): number {
+  const diff = target - cur;
+  if (Math.abs(diff) <= Math.max(Math.abs(target), Math.abs(cur), 1e-6) * 3e-4) return target;
+  return cur + diff * (1 - Math.exp(-dt / VIEW_TAU_SEC));
+}
+
+/** 动画帧的 scrollX：锚点恒定 + 可选内容末尾上限（与即时版各入口的 clamp 语义逐条一致）。 */
+function zoomScrollX(anim: TimeZoomAnim, gridW: number): number {
+  const anchored = Math.max(0, anim.anchorTick * anim.cur - anim.offsetLeft);
+  if (anim.spanMax === null) return anchored;
+  return Math.min(Math.max(0, anim.spanMax * anim.cur - gridW), anchored);
+}
+
+/** 动画帧的 scrollY：锚点恒定 + 行总高上限。 */
+function zoomScrollY(anim: RowZoomAnim, gridH: number): number {
+  return Math.min(Math.max(0, 128 * anim.cur - gridH), Math.max(0, (127 - anim.anchorMidi) * anim.cur - anim.offsetTop));
+}
+
+/** 音符跨度（tick）：键盘/工具栏缩放的 scrollX 上限基准。 */
+function spanTickOf(notes: readonly StudioNote[]): number {
+  return notes.reduce((max, note) => Math.max(max, note.start + note.length), 0);
+}
+
+/** 空轨的稳定空音符数组（避免每次渲染产生新引用）。 */
+const EMPTY_NOTES: StudioNote[] = [];
+
+/** 当前活动轨的内容跨度（tick）：人声轨看音符、音频轨看片段终点。 */
+function activeSpanTickOf(doc: StudioDoc, trackId: string): number {
+  const track = doc.tracks.find((item) => item.id === trackId);
+  if (!track) return 0;
+  if (track.kind === 'vocal') return spanTickOf(track.notes);
+  return track.clips.reduce((max, clip) => Math.max(max, audioClipEndTick(doc, clip)), 0);
+}
+
+export function useScoreEditor(options: UseScoreEditorOptions) {
+  const {
+    backend,
+    initialDoc,
+    doc: controlledDoc,
+    onDocChange,
+    voiceId,
+    language = 'zh',
+    renderConfig,
+    restSplitSeconds: restSplitOption,
+    storagePrefix = 'omni-score',
+  } = options;
+  const restSplitSeconds = restSplitOption ?? DEFAULT_REST_SPLIT;
+  const prewarmStorageKey = `${storagePrefix}-prewarm`;
+
+  // ── 工程 / 历史 / 选区 / 视图 ──
+  const [docState, setDocState] = useState<StudioDoc>(() => initialDoc ?? emptyDoc());
+  const doc = controlledDoc ?? docState;
+  // 活动轨：当前编辑/播放的人声轨或音频轨（找不到时退回第一条轨）。
+  const [activeTrackId, setActiveTrackId] = useState<string>(() => doc.tracks[0]?.id ?? '');
+  const activeTrack: StudioTrack = doc.tracks.find((track) => track.id === activeTrackId) ?? doc.tracks[0];
+  const activeVocal: VocalTrack | undefined = activeTrack?.kind === 'vocal' ? activeTrack : undefined;
+  const activeAudio: AudioTrack | undefined = activeTrack?.kind === 'audio' ? activeTrack : undefined;
+  const notes = activeVocal?.notes ?? EMPTY_NOTES;
+  const activeCurves: VocalCurves = activeVocal?.curves ?? emptyCurves(defaultCurveStep(doc.ticksPerBeat));
+  const activeTrackIdRef = useRef(activeTrack?.id ?? '');
+  activeTrackIdRef.current = activeTrack?.id ?? '';
+  const activeVocalIdRef = useRef<string | undefined>(activeVocal?.id);
+  activeVocalIdRef.current = activeVocal?.id;
+  const docRef = useRef(doc);
+  const onDocChangeRef = useRef(onDocChange);
+  onDocChangeRef.current = onDocChange;
+  const backendRef = useRef(backend);
+  backendRef.current = backend;
+  const [past, setPast] = useState<StudioDoc[]>([]);
+  const [future, setFuture] = useState<StudioDoc[]>([]);
+  const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [view, setViewBase] = useState<ViewState>({
+    pxPerTick: DEFAULT_PX_PER_TICK, rowHeight: 16, scrollX: 0, scrollY: (127 - 76) * 16, snap: 4, tool: 'draw',
+  });
+  const [editing, setEditing] = useState<{ id: string; field: 'lyric' | 'pinyin' } | null>(null);
+  /** PianoRoll 回报的网格区尺寸（px），供 zoom 做视口中心锚定；动画器经 ref 读实时值，state 供渲染消费者（预览区）订阅。 */
+  const rollViewportRef = useRef({ gridW: 600, gridH: 400 });
+  const [rollViewport, setRollViewportState] = useState({ gridW: 600, gridH: 400 });
+  const viewRef = useRef(view);
+  useEffect(() => {
+    viewRef.current = view;
+  });
+
+  // ── 视图动画（rAF 指数逼近）：缩放（锚点内容保持屏幕位置）与滚轮滚动（目标位置累积）。
+  // 连续手势可中途改目标（retarget）；拖拽平移仍即时；用户发起的平移/跳转在手势起点显式
+  // stopViewAnim() 终止动画；播放头自动跟随不终止——动画期间 scroll 每帧由动画器覆盖，
+  // 结束后跟随自然恢复。同一轴上滚动与缩放并发时滚动优先（后到的手势接管该轴，缩放轴继续
+  // 推进 scale/行高），滚动收敛后钉在落点直至动画整体结束。 ──
+  const viewAnimRef = useRef<ViewAnimState | null>(null);
+
+  const stopViewAnim = useCallback((): void => {
+    const anim = viewAnimRef.current;
+    if (!anim) return;
+    cancelAnimationFrame(anim.raf);
+    viewAnimRef.current = null;
+  }, []);
+
+  useEffect(() => () => stopViewAnim(), [stopViewAnim]);
+
+  const startViewAnim = useCallback(
+    (patch: { time?: TimeZoomAnim; rows?: RowZoomAnim; scrollX?: ScrollAxisAnim | null; scrollY?: ScrollAxisAnim | null }): void => {
+      const running = viewAnimRef.current;
+      if (running) {
+        if (patch.time) running.time = patch.time;
+        if (patch.rows) running.rows = patch.rows;
+        if (patch.scrollX !== undefined) running.scrollX = patch.scrollX;
+        if (patch.scrollY !== undefined) running.scrollY = patch.scrollY;
+        running.startedAt = performance.now();
+        return;
+      }
+      const anim: ViewAnimState = {
+        raf: 0,
+        last: 0,
+        startedAt: performance.now(),
+        time: patch.time ?? null,
+        rows: patch.rows ?? null,
+        scrollX: patch.scrollX ?? null,
+        scrollY: patch.scrollY ?? null,
+      };
+      viewAnimRef.current = anim;
+      const step = (ts: number): void => {
+        if (viewAnimRef.current !== anim) return;
+        const dt = anim.last ? Math.min((ts - anim.last) / 1000, 0.064) : 1 / 60;
+        anim.last = ts;
+        const settle = (ts - anim.startedAt) / 1000 >= VIEW_MAX_SEC;
+        const { gridW, gridH } = rollViewportRef.current;
+        if (anim.time) anim.time.cur = settle ? anim.time.target : approachView(anim.time.cur, anim.time.target, dt);
+        if (anim.rows) anim.rows.cur = settle ? anim.rows.target : approachView(anim.rows.cur, anim.rows.target, dt);
+        const pxNow = anim.time ? anim.time.cur : viewRef.current.pxPerTick;
+        const rowNow = anim.rows ? anim.rows.cur : viewRef.current.rowHeight;
+        const maxX = anim.scrollX ? Math.max(0, activeSpanTickOf(docRef.current, activeTrackIdRef.current) * pxNow - gridW) : 0;
+        const maxY = anim.scrollY ? Math.max(0, 128 * rowNow - gridH) : 0;
+        if (anim.scrollX) {
+          anim.scrollX.target = Math.max(0, Math.min(maxX, anim.scrollX.target));
+          anim.scrollX.cur = settle ? anim.scrollX.target : approachView(anim.scrollX.cur, anim.scrollX.target, dt);
+        }
+        if (anim.scrollY) {
+          anim.scrollY.target = Math.max(0, Math.min(maxY, anim.scrollY.target));
+          anim.scrollY.cur = settle ? anim.scrollY.target : approachView(anim.scrollY.cur, anim.scrollY.target, dt);
+        }
+        setViewBase((prev) => ({
+          ...prev,
+          ...(anim.time ? { pxPerTick: anim.time.cur } : {}),
+          ...(anim.rows ? { rowHeight: anim.rows.cur } : {}),
+          ...(anim.scrollX ? { scrollX: Math.max(0, Math.min(maxX, anim.scrollX.cur)) } : anim.time ? { scrollX: zoomScrollX(anim.time, gridW) } : {}),
+          ...(anim.scrollY ? { scrollY: Math.max(0, Math.min(maxY, anim.scrollY.cur)) } : anim.rows ? { scrollY: zoomScrollY(anim.rows, gridH) } : {}),
+        }));
+        if (
+          (!anim.time || anim.time.cur === anim.time.target) &&
+          (!anim.rows || anim.rows.cur === anim.rows.target) &&
+          (!anim.scrollX || anim.scrollX.cur === anim.scrollX.target) &&
+          (!anim.scrollY || anim.scrollY.cur === anim.scrollY.target)
+        ) {
+          viewAnimRef.current = null;
+          return;
+        }
+        anim.raf = requestAnimationFrame(step);
+      };
+      anim.raf = requestAnimationFrame(step);
+    },
+    [],
+  );
+
+  // ── 宿主适配器侧：发音/词典准备、渲染校验 ──
+  const [voicePrep, setVoicePrep] = useState({ busy: false, text: '', error: '', entries: 0, ready: false });
+  const lexicon = voicePrep;
+  const resolverReady = backend.prepareVoice ? voicePrep.ready : true;
+  const configError = useMemo(() => backend.validateConfig?.(renderConfig) ?? null, [backend, renderConfig]);
+  const hasSynth = Boolean(backend.renderSegment);
+  const canRenderBackend = backend.canRender ? backend.canRender(renderConfig) : true;
+  const [error, setError] = useState('');
+  const [log, setLog] = useState<string[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!backend.prepareVoice) {
+      setVoicePrep({ busy: false, text: '', error: '', entries: 0, ready: true });
+      return undefined;
+    }
+    if (!voiceId) {
+      setVoicePrep({ busy: false, text: '', error: '', entries: 0, ready: false });
+      return undefined;
+    }
+    setVoicePrep({ busy: true, text: '声库加载中…', error: '', entries: 0, ready: false });
+    const report = (status: VoicePrepStatus): void => {
+      if (cancelled) return;
+      setVoicePrep((prev) => ({
+        busy: status.busy ?? prev.busy,
+        text: status.text ?? prev.text,
+        error: status.error ?? prev.error,
+        entries: status.entries ?? prev.entries,
+        ready: status.ready ?? prev.ready,
+      }));
+    };
+    void backend.prepareVoice(voiceId, language, report).then(() => {
+      if (cancelled) return;
+      setVoicePrep((prev) => ({ ...prev, busy: false }));
+    }).catch((e) => {
+      if (cancelled) return;
+      setVoicePrep({
+        busy: false,
+        text: '',
+        error: e instanceof Error ? e.message : String(e),
+        entries: 0,
+        ready: false,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, voiceId, language]);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(prewarmStorageKey);
+      if (saved !== null) setAutoPrewarmState(saved !== '0');
+    } catch {
+      /* 本地存储不可用时保持默认开 */
+    }
+  }, [prewarmStorageKey]);
+
+  const setAutoPrewarm = useCallback((value: boolean): void => {
+    setAutoPrewarmState(value);
+    try {
+      window.localStorage.setItem(prewarmStorageKey, value ? '1' : '0');
+    } catch {
+      /* 本地存储不可用时仅本次会话生效 */
+    }
+    if (value) return;
+    // 关掉只影响「未播放时的自动预热」：在飞任务让它跑完，不再发新的；播放中不动（那是补漏不是预热）。
+    const { playing: nowPlaying, paused: nowPaused } = latestRef.current;
+    if (!nowPlaying && !nowPaused) queueRef.current?.setTasks([]);
+  }, [prewarmStorageKey]);
+
+  // ── 渲染与播放 ──
+  const [results, setResults] = useState<Map<string, SegmentResult>>(new Map());
+  /** 在飞任务的指纹集（队列快照）：段状态带据此标「渲染中」。 */
+  const [activeKeys, setActiveKeys] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const [progress, setProgress] = useState('');
+  const [rendering, setRendering] = useState(false);
+  const [playhead, setPlayhead] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  /** 暂停中（transport 停在当前位置，恢复从当前位置继续；后台渲染不受影响）。 */
+  const [paused, setPaused] = useState(false);
+  /** 播放头停住等待声源渲染的段 index（null = 未在等待）。 */
+  const [awaitSeg, setAwaitSeg] = useState<number | null>(null);
+  /** 编辑后自动预渲染（默认开）；关掉后只在按下播放时补渲染。 */
+  const [autoPrewarm, setAutoPrewarmState] = useState(true);
+  const playheadRef = useRef(0);
+  /** 结果 / 失败 / 段视图的同步镜像：队列与调度回调读最新值，不等 React flush。 */
+  const resultsRef = useRef(results);
+  const failedRef = useRef(failed);
+  const viewsRef = useRef<SegmentView[]>([]);
+  /** 上一次交给播放器的段索引集：轨道切换后用于停掉/清掉已不存在的段声源。 */
+  const scheduledIndexesRef = useRef<ReadonlySet<number>>(new Set<number>());
+  const targetKeysRef = useRef<ReadonlySet<number>>(new Set<number>());
+  /** 队列任务执行时需要的最新上下文（宿主渲染配置 / 运输态）。 */
+  const latestRef = useRef({ renderConfig, playing, paused });
+
+  const note = useCallback((message: string): void => {
+    setLog((lines) => [`${new Date().toLocaleTimeString()} ${message}`, ...lines].slice(0, 80));
+  }, []);
+
+  const apply = useCallback((next: StudioDoc): void => {
+    docRef.current = next;
+    setDocState(next);
+    onDocChangeRef.current?.(next);
+  }, []);
+
+  useEffect(() => {
+    if (controlledDoc !== undefined) docRef.current = controlledDoc;
+  }, [controlledDoc]);
+
+  /** 提交一次编辑并压历史（拖动结束、歌词落盘都走这里，拖动过程用 draft 不入栈）。 */
+  const commit = useCallback((next: StudioDoc): void => {
+    setPast((stack) => [...stack.slice(-150), docRef.current]);
+    setFuture([]);
+    apply(next);
+  }, [apply]);
+
+  const undo = useCallback((): void => {
+    setPast((stack) => {
+      const prev = stack[stack.length - 1];
+      if (!prev) return stack;
+      setFuture((f) => [docRef.current, ...f]);
+      apply(prev);
+      return stack.slice(0, -1);
+    });
+  }, [apply]);
+
+  const redo = useCallback((): void => {
+    setFuture((stack) => {
+      const next = stack[0];
+      if (!next) return stack;
+      setPast((p) => [...p, docRef.current]);
+      apply(next);
+      return stack.slice(1);
+    });
+  }, [apply]);
+
+  /** 曲速（BPM）：入撤销栈可回退；值不变时不产生历史。 */
+  const setTempo = useCallback((bpm: number): void => {
+    const next = setTempoDoc(docRef.current, bpm);
+    if (next !== docRef.current) commit(next);
+  }, [commit]);
+
+  // ── 时间轴解析（整轴一次；选区只过滤要渲染的段，不动段边界）──
+  // 活动轨为音频轨时没有可渲染的人声段；反之只解析当前人声轨。
+  const timeline = useMemo<ResolvedTimeline>(() => {
+    if (!activeVocal) return { notes: [], dropped: [], curves: emptyCurves(defaultCurveStep(doc.ticksPerBeat)) };
+    return resolveTimeline(doc, 0, MAX_TICK, activeVocal.id);
+  }, [doc, activeVocal]);
+  const segments = useMemo(() => splitSegments(timeline, restSplitSeconds), [timeline, restSplitSeconds]);
+  const dropped = useMemo(() => new Set(timeline.dropped), [timeline.dropped]);
+
+  // 音频资产后补登记时触发重算：可播放片段与导出混音都按 assetId 取 PCM。
+  const assetsVersion = useSyncExternalStore(subscribeAudioAssets, getAudioAssetsVersion, getAudioAssetsVersion);
+  const audioClips = useMemo<PlayableClip[]>(() => {
+    const list: PlayableClip[] = [];
+    for (const track of doc.tracks) {
+      if (track.kind !== 'audio') continue;
+      for (const clip of track.clips) {
+        const asset = getAudioAsset(clip.assetId);
+        if (!asset) continue;
+        list.push({
+          key: `${track.id}:${clip.id}`,
+          atSec: audioClipStartSec(doc, clip),
+          offsetSec: clip.offsetSec,
+          durationSec: clip.durationSec,
+          gain: clip.gain ?? 1,
+          samples: asset.samples,
+          sampleRate: asset.sampleRate,
+        });
+      }
+    }
+    return list;
+  }, [doc, assetsVersion]);
+  const audioSpanSec = useMemo(
+    () => doc.tracks.reduce((max, track) => (track.kind === 'audio'
+      ? track.clips.reduce((inner, clip) => Math.max(inner, audioClipStartSec(doc, clip) + clip.durationSec), max)
+      : max), 0),
+    [doc],
+  );
+  const vocalEndSec = segments.length ? segments[segments.length - 1].endSec : 0;
+  const totalSeconds = Math.max(vocalEndSec, audioSpanSec);
+  const resolve = useMemo<SyllableResolver | undefined>(() => {
+    const fn = backend.resolveSyllable;
+    return fn ? (lyric, pinyin) => fn(lyric, pinyin) : undefined;
+  }, [backend]);
+
+  /** 选区跨度（tick）；未选 = 全曲。 */
+  const selectionSpan = useMemo(() => {
+    if (!selection.size) return null;
+    let from = Infinity;
+    let to = -Infinity;
+    for (const item of notes) {
+      if (!selection.has(item.id)) continue;
+      from = Math.min(from, item.start);
+      to = Math.max(to, item.start + item.length);
+    }
+    return Number.isFinite(from) && to > from ? { from, to } : null;
+  }, [notes, selection]);
+
+  const targetKeys = useMemo(() => {
+    if (!selectionSpan) return new Set(segments.map((s) => s.index));
+    const hits = new Set<number>();
+    for (const segment of segments) {
+      if (segment.startTick < selectionSpan.to && segment.endTick > selectionSpan.from) hits.add(segment.index);
+    }
+    return hits;
+  }, [segments, selectionSpan]);
+
+  /** 段 → 中立契约载荷 + 指纹 + 已缓存波形 + UI 派生视图（groups/blocks/boundaries）。 */
+  const views = useMemo<SegmentView[]>(() => {
+    return segments.map((segment) => {
+      const detailed = buildSegmentPayloadDetailed(segment, resolve, {
+        language,
+        trackLanguage: activeVocal?.language,
+      });
+      const payload = detailed.payload;
+      const fingerprint = backend.fingerprint
+        ? backend.fingerprint({ segment, payload, config: renderConfig })
+        : defaultFingerprint(payload, renderConfig);
+      const audio = results.get(fingerprint) ?? null;
+      const groups = groupViews(segment, payload.syllables, payload.members);
+      const blocks = phonemeBlocks(groups, payload.effective);
+      return {
+        segment,
+        payload,
+        fingerprint,
+        status: audio ? 'ready' : 'idle' as SegmentStatus,
+        audio,
+        groups,
+        blocks,
+        boundaries: detailed.plan.boundaries,
+      };
+    });
+  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language]);
+
+  const viewsWithStatus = useMemo<SegmentView[]>(() => views.map((item) => ({
+    ...item,
+    status: item.audio
+      ? 'ready'
+      : activeKeys.has(item.fingerprint)
+        ? 'rendering'
+        : failed.has(item.fingerprint)
+          ? 'failed'
+          : targetKeys.has(item.segment.index)
+            ? 'queued'
+            : 'idle',
+  })), [views, activeKeys, failed, targetKeys]);
+
+  /** 镜像同步（渲染期直接赋值）：队列与调度回调读最新事实，不等 effect 落地——
+   *  否则编辑后一帧内完成的任务会通过 stale 检查，把过期音频写进播放器。 */
+  viewsRef.current = viewsWithStatus;
+  resultsRef.current = results;
+  failedRef.current = failed;
+  latestRef.current = { renderConfig, playing, paused };
+  targetKeysRef.current = targetKeys;
+
+  /** 音符 → 音节/组（UI 的歌词行、红标与编辑面板共用）。 */
+  const layout = useMemo(() => {
+    const syllableByNote = new Map<string, Syllable>();
+    const groupByNote = new Map<string, GroupView>();
+    const unknownNotes = new Set<string>();
+    for (const item of viewsWithStatus) {
+      for (const group of item.groups) {
+        const syllable = {
+          lyric: group.lyric,
+          pinyin: group.pinyin,
+          phonemes: group.phonemes,
+          unknown: group.unknown,
+        };
+        for (const id of group.ids) {
+          syllableByNote.set(id, syllable);
+          groupByNote.set(id, group);
+          if (group.unknown && !group.rest) unknownNotes.add(id);
+        }
+      }
+    }
+    return { syllableByNote, groupByNote, unknownNotes };
+  }, [viewsWithStatus]);
+
+  const unknownLyrics = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of viewsWithStatus) {
+      if (!targetKeys.has(item.segment.index)) continue;
+      for (const lyric of item.payload.unknown) set.add(lyric);
+    }
+    return [...set];
+  }, [viewsWithStatus, targetKeys]);
+
+  const summary = useMemo(() => {
+    const target = viewsWithStatus.filter((v) => targetKeys.has(v.segment.index));
+    const ready = target.filter((v) => v.audio).length;
+    return `${ready}/${target.length} 段有声${selectionSpan ? '（选区内）' : '（全曲）'} · ${segments.length} 段 / ${totalSeconds.toFixed(1)}s`;
+  }, [viewsWithStatus, targetKeys, selectionSpan, segments.length, totalSeconds]);
+
+  const playbackMissingCount = useMemo(
+    () => viewsWithStatus.filter((v) => targetKeys.has(v.segment.index) && !v.audio).length,
+    [viewsWithStatus, targetKeys],
+  );
+
+  // ── 播放调度（缓存段增量注册进播放器；段引用未变时 upsert 自动跳过） ──
+  const schedule = useCallback((): void => {
+    const player = getStudioPlayer();
+    player.setDuration(totalSeconds);
+    player.setAudioClips(audioClips);
+    const currentIndexes = new Set<number>();
+    for (const v of viewsWithStatus) {
+      currentIndexes.add(v.segment.index);
+      // 读同步镜像而非快照：刚完成的任务已写入结果，不能被误判为失效而删掉波形。
+      const audio = resultsRef.current.get(v.fingerprint) ?? null;
+      if (audio) {
+        player.upsertSegment({
+          index: v.segment.index,
+          atSec: v.segment.startSec,
+          samples: audio.samples,
+          sampleRate: audio.sampleRate,
+        });
+      } else {
+        // 编辑/重切后该段内容已变：旧波形必须立即失效，否则播放头会播出过期音频。
+        player.invalidateSegment(v.segment.index);
+      }
+    }
+    // 切换/删除轨道后不再存在的段索引：停掉已排声源并清掉播放器缓存
+    for (const index of scheduledIndexesRef.current) {
+      if (!currentIndexes.has(index)) player.invalidateSegment(index);
+    }
+    scheduledIndexesRef.current = currentIndexes;
+    // 播放中段边界变化（编辑/重切）同步期望表，后续未排段才会按新位置调度
+    player.updateExpect(viewsWithStatus.filter((v) => targetKeys.has(v.segment.index)).map((v) => ({ index: v.segment.index, atSec: v.segment.startSec })));
+  }, [viewsWithStatus, totalSeconds, targetKeys, audioClips]);
+
+  useEffect(() => {
+    schedule();
+  }, [schedule]);
+
+  const cancelRender = useCallback((): void => {
+    // ■ 停止是显式「别再生成」：预热也不许自启，直到下一次编辑（待渲染集合变化）。
+    userCancelledRef.current = true;
+    busyRef.current = false; // 取消不是「补齐完成」，别让 onChange 报队列清空
+    queueRef.current?.cancel();
+    setProgress('');
+    note('已取消生成');
+  }, [note]);
+
+  /** 停止（transport ■）：回本次播放起点，并取消后台渲染。 */
+  const stop = useCallback((): void => {
+    cancelRender();
+    const player = getStudioPlayer();
+    player.stop();
+    playheadRef.current = player.position;
+    setPlayhead(player.position);
+    setAwaitSeg(null);
+    setPlaying(false);
+    setPaused(false);
+  }, [cancelRender]);
+
+  /** 暂停（标准交互）：播放头冻结在当前位置；会话与后台渲染保留，恢复从暂停点继续。 */
+  const pause = useCallback((): void => {
+    const player = getStudioPlayer();
+    player.pause();
+    playheadRef.current = player.position;
+    setPlayhead(player.position);
+    setAwaitSeg(null);
+    setPlaying(false);
+    setPaused(true);
+  }, []);
+
+  /** 渲染队列：单例于 hook 生命周期内；待办集整表替换，并发与顺序由队列自己算。 */
+  const queueRef = useRef<RenderQueue<RenderTask> | null>(null);
+  const busyRef = useRef(false);
+  if (!queueRef.current) {
+    queueRef.current = new RenderQueue<RenderTask>({
+      run: async (task, signal) => {
+        const { renderConfig: config } = latestRef.current;
+        const item = task.view;
+        const api = backendRef.current;
+        if (!api.renderSegment) {
+          note(`段 ${item.segment.index + 1} 跳过：主机未提供合成后端`);
+          return;
+        }
+        const onEvent = (event: RenderStageEvent): void => {
+          const lanes = queueRef.current?.snapshot.inflight.length ?? 1;
+          setProgress(`渲染 ${lanes} 路 · 段 ${item.segment.index + 1} ${event.stage} ${event.status ?? ''}`.trim());
+        };
+        const outcome = await api.renderSegment({
+          segment: item.segment,
+          payload: item.payload,
+          config,
+          onEvent,
+          signal,
+        });
+        // 渲染期间工程被改：该指纹已不属于任何当前段 → 丢弃过期结果，不入缓存也不进播放器。
+        if (!viewsRef.current.some((v) => v.fingerprint === task.key)) {
+          note(`段 ${item.segment.index + 1} 结果已过期（渲染期间被编辑），已丢弃`);
+          return;
+        }
+        const record: SegmentResult = {
+          samples: outcome.samples,
+          sampleRate: outcome.sampleRate,
+        };
+        const next = new Map(resultsRef.current).set(task.key, record);
+        resultsRef.current = next;
+        setResults(next);
+        getStudioPlayer().upsertSegment({
+          index: item.segment.index,
+          atSec: item.segment.startSec,
+          samples: outcome.samples,
+          sampleRate: outcome.sampleRate,
+        });
+        note(outcome.log ?? `段 ${item.segment.index + 1} 完成`);
+      },
+      isSettled: (key) => resultsRef.current.has(key) || failedRef.current.has(key),
+      onSettled: (task, error) => {
+        if (!error) return;
+        // 渲染期间工程被改：该指纹已不属于当前任何段 → 失败结论无主，不标记也不通知播放器。
+        if (!viewsRef.current.some((v) => v.fingerprint === task.key)) {
+          note(`段 ${task.index + 1} 失败结果已过期（渲染期间被编辑），忽略`);
+          return;
+        }
+        // 单段失败不中断队列：标记该段（播放器跳过），后续段继续发。
+        const message = error instanceof Error ? error.message : String(error);
+        const next = new Set(failedRef.current).add(task.key);
+        failedRef.current = next;
+        setFailed(next);
+        getStudioPlayer().failSegment(task.index);
+        setError(message);
+        note(`段 ${task.index + 1} 失败：${message}（后续段继续渲染）`);
+      },
+      onChange: (snapshot) => {
+        setActiveKeys(new Set(snapshot.inflight));
+        const busy = snapshot.inflight.length > 0 || snapshot.pending > 0;
+        setRendering(busy);
+        if (busy) {
+          const labels = snapshot.inflight
+            .map((key) => viewsRef.current.find((v) => v.fingerprint === key)?.segment.index)
+            .filter((index): index is number => index !== undefined)
+            .map((index) => index + 1);
+          setProgress(`渲染 ${snapshot.inflight.length} 路${labels.length ? `（段 ${labels.join('、')}）` : ''}${snapshot.pending ? ` · 待发 ${snapshot.pending}` : ''}`);
+        } else {
+          setProgress('');
+        }
+        if (busyRef.current && !busy) note('队列已清空：缺失段全部补齐');
+        busyRef.current = busy;
+      },
+    });
+  }
+
+  /** 把当前待渲染段整表交给队列（scope：all = 全曲预热；target = 播放选区）。 */
+  const syncQueue = useCallback((scope: 'all' | 'target'): void => {
+    const queue = queueRef.current;
+    if (!queue) return;
+    const tasks: RenderTask[] = viewsRef.current
+      .filter((v) => (scope === 'all' || targetKeysRef.current.has(v.segment.index))
+        && !resultsRef.current.has(v.fingerprint)
+        && !failedRef.current.has(v.fingerprint)
+        && v.payload.unknown.length === 0)
+      .map((v) => ({ key: v.fingerprint, atSec: v.segment.startSec, index: v.segment.index, view: v }));
+    queue.setTasks(tasks);
+  }, []);
+
+  /** 待渲染集合变化（含编辑、播放中改词）：预热全曲 / 播放中只补选区。 */
+  const pendingSignature = useMemo(
+    () => viewsWithStatus.filter((v) => !v.audio && !failed.has(v.fingerprint) && !v.payload.unknown.length).map((v) => v.fingerprint).join(','),
+    [viewsWithStatus, failed],
+  );
+  const canRender = hasSynth && canRenderBackend && resolverReady && !configError;
+  /** 用户显式停止过（■）：预热不得自启，直到待渲染集合变化（下次编辑）。 */
+  const userCancelledRef = useRef(false);
+  useEffect(() => {
+    userCancelledRef.current = false;
+  }, [pendingSignature]);
+  useEffect(() => {
+    const transporting = playing || paused;
+    // 关掉预热且未在播放 → 不自动发；播放中的补漏与开关无关。
+    if (!canRender || (!autoPrewarm && !transporting)) return undefined;
+    const timer = window.setTimeout(() => {
+      if (userCancelledRef.current && !transporting) return;
+      syncQueue(transporting ? 'target' : 'all');
+      queueRef.current?.start();
+    }, PREWARM_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+    // pendingSignature 而非 viewsWithStatus：只有「待渲染集合」变了才需要重新整表交给队列。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPrewarm, canRender, pendingSignature, playing, paused, syncQueue]);
+
+  /** 播放头同步给队列（节流）：并发档位按「距下一段还有多久」重算。 */
+  useEffect(() => {
+    const queue = queueRef.current;
+    if (!queue) return undefined;
+    if (!playing && !paused) {
+      queue.setCursor(playheadRef.current, false);
+      return undefined;
+    }
+    queue.setCursor(playheadRef.current, playing);
+    const timer = window.setInterval(() => queue.setCursor(playheadRef.current, playing), CURSOR_SYNC_MS);
+    return () => window.clearInterval(timer);
+  }, [playing, paused]);
+
+
+  /** 失败段给第二次机会：清 hook 与播放器的失败标记（队列候选恢复、播放器重新调度），
+   *  由再次要求播放（播放/恢复）触发。 */
+  const clearFailedAll = useCallback((): void => {
+    const cleared = new Set<string>();
+    failedRef.current = cleared;
+    setFailed(cleared);
+    getStudioPlayer().clearFailed();
+  }, []);
+
+  /** 唯一播放入口（标准交互）：未播→播放；播放中→暂停；暂停中→恢复。
+   * 按下即响应——播放头立即走；缺失段后台渲染，未就绪自动等待，就绪续播，失败段跳过。 */
+  const play = useCallback(async (): Promise<void> => {
+    const player = getStudioPlayer();
+    if (playing) {
+      pause();
+      return;
+    }
+    if (!totalSeconds) {
+      setError('先画一些带歌词的音符或添加音频片段再播放');
+      return;
+    }
+    const target = viewsWithStatus.filter((v) => targetKeys.has(v.segment.index));
+    if (!target.length && !audioClips.length) {
+      setError(resolverReady
+        ? '没有可播放的段：选区里至少需要一个带歌词的音符'
+        : lexicon.error || (voiceId ? '声库信息加载中，请稍后重试' : '请先选择声库'));
+      return;
+    }
+    const missing = target.filter((v) => !v.audio);
+    if (paused) {
+      // 恢复：会话与播放窗口保留，本次播放起点不变；失败段自动重试（清标记后队列重发），
+      // 缺失段继续补渲染（start 幂等，不会起第二个循环）
+      setError('');
+      clearFailedAll();
+      player.prime();
+      player.resume();
+      setPlaying(true);
+      setPaused(false);
+      syncQueue('target');
+      queueRef.current?.start();
+      return;
+    }
+    if (missing.length) {
+      if (!backend.renderSegment) {
+        setError('当前环境未提供合成后端');
+        return;
+      }
+      if (backend.canRender && !backend.canRender(renderConfig)) {
+        setError(backend.renderDisabledReason?.(renderConfig, 'play') ?? '当前无法生成音频');
+        return;
+      }
+      if (unknownLyrics.length) {
+        setError(!resolverReady && backend.prepareVoice
+          ? '声库词典未就绪，无法解析无显式音素的歌词'
+          : `音节未解析或未命中：${unknownLyrics.slice(0, 8).join(' ')}（可补显式音素或改发音覆写）`);
+        return;
+      }
+      if (configError) {
+        setError(configError);
+        return;
+      }
+      clearFailedAll();
+    }
+    const range = playbackWindow({
+      totalSeconds,
+      tempo: doc.tempo,
+      ticksPerBeat: doc.ticksPerBeat,
+      selection: selectionSpan,
+      currentSec: playheadRef.current,
+    });
+    setError('');
+    player.onAwait = (index) => setAwaitSeg(index);
+    player.prime(); // 播放头立即走的前提：AudioContext 必须在本次点击手势内解锁
+    schedule();
+    player.expect(target.map((v) => ({ index: v.segment.index, atSec: v.segment.startSec })));
+    player.playCloud(range.fromSec, range.toSec);
+    setPlaying(true);
+    setPaused(false);
+    if (!missing.length) {
+      note(target.length ? `${target.length} 段音频已就绪` : `播放 ${audioClips.length} 个音频片段`);
+      return;
+    }
+    note(`播放 ${target.length} 段，其中 ${missing.length} 段边播边生成`);
+    syncQueue('target');
+    queueRef.current?.start();
+    queueRef.current?.setCursor(range.fromSec, true);
+  }, [playing, paused, pause, totalSeconds, viewsWithStatus, targetKeys, audioClips, backend, renderConfig, resolverReady, unknownLyrics, configError, voiceId, lexicon.error, doc.tempo, doc.ticksPerBeat, selectionSpan, note, schedule, syncQueue, clearFailedAll]);
+
+  const seek = useCallback((seconds: number): void => {
+    const value = Math.max(0, Math.min(totalSeconds, seconds));
+    const actual = getStudioPlayer().seek(value);
+    playheadRef.current = actual;
+    setPlayhead(actual);
+  }, [totalSeconds]);
+
+  // 播放头由 AudioContext 推导，rAF 只负责把它搬进渲染
+  useEffect(() => {
+    if (!playing) return undefined;
+    let raf = 0;
+    const step = (): void => {
+      const player = getStudioPlayer();
+      playheadRef.current = player.position;
+      setPlayhead(player.position);
+      if (player.tick() === 'ended') setPlaying(false);
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [playing]);
+
+  // 播放器是模块级单例：页面卸载只停播放，AudioContext 留待复用，杜绝 HMR/重挂产生孤儿实例
+  useEffect(() => () => getStudioPlayer().stop(), []);
+
+  // ── 编辑动作（供 roll 与快捷键共用） ──
+  const snapFor = useCallback((tick: number): number => snapTick(tick, docRef.current.ticksPerBeat, view.snap), [view.snap]);
+
+  // 新画音符的默认长度（tick）：跟随最近 resize 过的音符；从未调整过时用四分之一音符（1 拍）
+  const drawLengthRef = useRef<number | null>(null);
+
+  /** 纯歌词/拼音操作清掉旧 syllable 后，同步调用宿主 G2P 生成并写入结构化音节（同一次 commit）。 */
+  const materializeSyllables = useCallback((
+    nextDoc: StudioDoc,
+    targetIds: ReadonlySet<string>,
+    trackId?: string,
+  ): StudioDoc => {
+    const resolver = backendRef.current.resolveSyllable;
+    if (!resolver || !targetIds.size) return nextDoc;
+    const track = findVocalTrack(nextDoc, trackId);
+    if (!track) return nextDoc;
+    const sorted = [...track.notes].sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const byGroup = new Map<string, StudioNote[]>();
+    for (const note of sorted) {
+      const list = byGroup.get(note.groupId) ?? [];
+      list.push(note);
+      byGroup.set(note.groupId, list);
+    }
+    const units: SyllableUnitInput[] = [];
+    const handled = new Set<string>();
+    const fallbackLanguage = track.language ?? language ?? 'zh';
+    const languageClean = fallbackLanguage.trim().toLowerCase() || undefined;
+    for (const note of sorted) {
+      if (!targetIds.has(note.id)) continue;
+      const members = byGroup.get(note.groupId) ?? [note];
+      if (handled.has(note.groupId)) continue;
+      handled.add(note.groupId);
+      if (members.some((member) => member.syllable !== undefined)) continue;
+      const voiceNote = members.find((member) => member.lyric.trim() !== '');
+      if (!voiceNote) continue;
+      const hit = resolver(voiceNote.lyric, voiceNote.pinyin);
+      if (!hit || hit.unknown) continue;
+      if (!Array.isArray(hit.tokens) || hit.tokens.length === 0) continue;
+      if (!hit.tokens.every((token) => typeof token === 'string' && token.trim() !== '')) continue;
+      units.push({
+        noteIds: members.map((member) => member.id),
+        phonemes: hit.tokens,
+        ...(languageClean ? { language: languageClean } : {}),
+        label: voiceNote.lyric,
+      });
+    }
+    return units.length ? applySyllableUnits(nextDoc, units, trackId) : nextDoc;
+  }, [language]);
+
+  /** 把当前视图中已解析但尚未落盘（旧文档 fallback 歌词）的音节写进文档，供时长编辑/预测挂载计划。 */
+  const ensureItemSyllables = useCallback((baseDoc: StudioDoc, item: SegmentView): StudioDoc => {
+    const track = findVocalTrack(baseDoc, activeVocalIdRef.current);
+    if (!track) return baseDoc;
+    const byId = new Map(track.notes.map((note) => [note.id, note]));
+    const units: SyllableUnitInput[] = [];
+    item.groups.forEach((group, index) => {
+      if (group.rest || group.unknown) return;
+      const syllable = item.payload.syllables[index];
+      if (!syllable || syllable.phonemes.length === 0) return;
+      const carrierId = group.ids[0];
+      if (!carrierId) return;
+      const carrier = byId.get(carrierId);
+      if (!carrier || carrier.syllable) return;
+      units.push({
+        noteIds: [...group.ids],
+        phonemes: [...syllable.phonemes],
+        ...(syllable.language ? { language: syllable.language } : {}),
+      });
+    });
+    return units.length ? applySyllableUnits(baseDoc, units, activeVocalIdRef.current) : baseDoc;
+  }, []);
+
+  const createNote = useCallback((start: number, midi: number): { id: string; start: number; length: number; midi: number } => {
+    const doc = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    const length = Math.max(1, drawLengthRef.current ?? doc.ticksPerBeat);
+    const snapped = Math.max(0, snapFor(start));
+    const created = makeNote(snapped, length, midi, DEFAULT_NOTE_LYRIC);
+    let next = addNotes(doc, [created], trackId);
+    next = materializeSyllables(next, new Set([created.id]), trackId);
+    commit(next);
+    setSelection(new Set([created.id]));
+    setEditing(null);
+    getStudioPlayer().audition(midi);
+    return { id: created.id, start: created.start, length: created.length, midi: created.midi };
+  }, [commit, snapFor, materializeSyllables]);
+
+  const moveSelection = useCallback((ids: ReadonlySet<string>, deltaTick: number, deltaMidi: number): void => {
+    commit(shiftNotes(docRef.current, ids, deltaTick, deltaMidi, activeVocalIdRef.current));
+  }, [commit]);
+
+  /** 歌词 + 发音覆写同一次提交：改词清旧音节并同步宿主 G2P 重新写入（一次撤销回退）。 */
+  const patchText = useCallback((id: string, lyricValue: string, pinyinValue?: string): void => {
+    const base = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    let next = setLyric(base, id, lyricValue, trackId);
+    if (pinyinValue !== undefined) next = setPinyin(next, id, pinyinValue, trackId);
+    if (next === base) return;
+    next = materializeSyllables(next, new Set([id]), trackId);
+    commit(next);
+  }, [commit, materializeSyllables]);
+
+  const patchLyric = useCallback((id: string, value: string): void => {
+    patchText(id, value);
+  }, [patchText]);
+
+  const patchPinyin = useCallback((id: string, value: string): void => {
+    const base = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    let next = setPinyin(base, id, value, trackId);
+    if (next === base) return;
+    next = materializeSyllables(next, new Set([id]), trackId);
+    commit(next);
+  }, [commit, materializeSyllables]);
+
+  /** 选区批量填词：文本按空白分段逐个填入，随宿主 G2P 一次提交整单撤销。 */
+  const fillLyrics = useCallback((ids: ReadonlySet<string>, text: string): void => {
+    const lyrics = text.trim().split(/\s+/).filter(Boolean);
+    if (!lyrics.length) return;
+    const base = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    let next = fillLyricsDoc(base, ids, lyrics, trackId);
+    if (next === base) return;
+    next = materializeSyllables(next, ids, trackId);
+    commit(next);
+  }, [commit, materializeSyllables]);
+
+  const mergeGroups = useCallback((): void => {
+    const base = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    const selected = new Set(selection);
+    let next = mergeSelection(base, selected, trackId);
+    if (next === base) return;
+    next = materializeSyllables(next, selected, trackId);
+    commit(next);
+  }, [selection, commit, materializeSyllables]);
+
+  /** 歌词或拼音回车后移到相邻音符；Shift+Enter 回退。 */
+  const advanceEditing = useCallback((id: string, backwards = false): void => {
+    const ordered = [...(findVocalTrack(docRef.current, activeVocalIdRef.current)?.notes ?? [])].sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : 1));
+    const index = ordered.findIndex((n) => n.id === id);
+    const nextNote = ordered[index + (backwards ? -1 : 1)];
+    if (!nextNote) {
+      setEditing(null);
+      return;
+    }
+    setSelection(new Set([nextNote.id]));
+    setEditing({ id: nextNote.id, field: 'lyric' });
+  }, []);
+
+  const removeSelection = useCallback((): void => {
+    if (!selection.size) return;
+    commit(deleteNotes(docRef.current, selection, activeVocalIdRef.current));
+    setSelection(new Set<string>());
+  }, [selection, commit]);
+
+  /** 右键删除/滑动连删：逐个删除，selection 里同步剔除，避免残留死 id。 */
+  const removeNotes = useCallback((ids: readonly string[]): void => {
+    if (!ids.length) return;
+    commit(deleteNotes(docRef.current, new Set(ids), activeVocalIdRef.current));
+    setSelection((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+  }, [commit]);
+
+  const nudgeSelection = useCallback((deltaTick: number, deltaMidi: number): void => {
+    if (!selection.size || (!deltaTick && !deltaMidi)) return;
+    const trackId = activeVocalIdRef.current;
+    commit(shiftNotes(docRef.current, selection, deltaTick, deltaMidi, trackId));
+    if (deltaMidi) {
+      const first = (findVocalTrack(docRef.current, trackId)?.notes ?? []).find((item) => selection.has(item.id));
+      if (first) getStudioPlayer().audition(first.midi);
+    }
+  }, [selection, commit]);
+
+  const selectBox = useCallback((fromTick: number, toTick: number, midiA: number, midiB: number, additive: boolean): void => {
+    const lo = Math.min(fromTick, toTick);
+    const hi = Math.max(fromTick, toTick);
+    const high = Math.max(midiA, midiB);
+    const low = Math.min(midiA, midiB);
+    const hits = (findVocalTrack(docRef.current, activeVocalIdRef.current)?.notes ?? [])
+      .filter((n) => n.start < hi && n.start + n.length > lo && n.midi >= low && n.midi <= high)
+      .map((n) => n.id);
+    setSelection((prev) => (additive ? new Set([...prev, ...hits]) : new Set(hits)));
+  }, []);
+
+  const toggleNote = useCallback((id: string, additive: boolean): void => {
+    setSelection((prev) => {
+      if (!additive) return new Set([id]);
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  // ── 多轨 / 参数曲线 / 音频片段 ──
+  const setActiveTrack = useCallback((id: string): void => {
+    const current = docRef.current;
+    if (id === activeTrackIdRef.current) return;
+    if (!current.tracks.some((track) => track.id === id)) return;
+    activeTrackIdRef.current = id;
+    setActiveTrackId(id);
+    setSelection(new Set<string>());
+    setEditing(null);
+  }, []);
+
+  const addVocalTrack = useCallback((name?: string): string => {
+    const current = docRef.current;
+    const track = emptyVocalTrack(name?.trim() || suggestTrackName(current, 'vocal'), {
+      stepTick: defaultCurveStep(current.ticksPerBeat),
+    });
+    commit(addTrackDoc(current, track));
+    activeTrackIdRef.current = track.id;
+    setActiveTrackId(track.id);
+    setSelection(new Set<string>());
+    setEditing(null);
+    return track.id;
+  }, [commit]);
+
+  const addAudioTrack = useCallback((name?: string): string => {
+    const current = docRef.current;
+    const track = emptyAudioTrack(name?.trim() || suggestTrackName(current, 'audio'));
+    commit(addTrackDoc(current, track));
+    activeTrackIdRef.current = track.id;
+    setActiveTrackId(track.id);
+    setSelection(new Set<string>());
+    setEditing(null);
+    return track.id;
+  }, [commit]);
+
+  const renameTrack = useCallback((id: string, name: string): void => {
+    const clean = name.trim();
+    if (!clean) return;
+    try {
+      const next = renameTrackDoc(docRef.current, id, clean);
+      if (next !== docRef.current) commit(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [commit]);
+
+  const removeTrack = useCallback((id: string): void => {
+    const current = docRef.current;
+    if (current.tracks.length <= 1) return;
+    try {
+      const next = removeTrackDoc(current, id);
+      if (next === current) return;
+      commit(next);
+      if (activeTrackIdRef.current === id) {
+        const fallback = next.tracks[0];
+        activeTrackIdRef.current = fallback.id;
+        setActiveTrackId(fallback.id);
+        setSelection(new Set<string>());
+        setEditing(null);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [commit]);
+
+  const reorderTrack = useCallback((id: string, toIndex: number): void => {
+    try {
+      const next = moveTrackDoc(docRef.current, id, toIndex);
+      if (next !== docRef.current) commit(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [commit]);
+
+  /** 曲线写操作公共壳：只作用于当前活动人声轨；非法输入转成界面错误。 */
+  const applyCurveOp = useCallback((op: (current: StudioDoc, trackId: string) => StudioDoc): void => {
+    const trackId = activeVocalIdRef.current;
+    if (!trackId) return;
+    try {
+      const next = op(docRef.current, trackId);
+      if (next !== docRef.current) commit(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [commit]);
+
+  /** 新建曲线：缺省长度覆盖当前轨音符跨度（与现有曲线共用网格）。 */
+  const addCurve = useCallback((curveId: string, options?: { value?: number; length?: number }): void => {
+    applyCurveOp((current, trackId) => {
+      const track = findVocalTrack(current, trackId);
+      if (!track) return current;
+      const step = Math.max(1, track.curves.stepTick || defaultCurveStep(current.ticksPerBeat));
+      const span = spanTickOf(track.notes);
+      const length = options?.length ?? Math.max(curveGridLength(track.curves), span > 0 ? Math.ceil(span / step) + 1 : 0);
+      return ensureCurveDoc(current, trackId, curveId, { value: options?.value ?? 0, length });
+    });
+  }, [applyCurveOp]);
+
+  const removeCurve = useCallback((curveId: string): void => {
+    applyCurveOp((current, trackId) => removeCurveDoc(current, trackId, curveId));
+  }, [applyCurveOp]);
+
+  const setCurveValues = useCallback((curveId: string, values: readonly number[]): void => {
+    applyCurveOp((current, trackId) => setCurveValuesDoc(current, trackId, curveId, values));
+  }, [applyCurveOp]);
+
+  const setCurveValue = useCallback((curveId: string, index: number, value: number): void => {
+    applyCurveOp((current, trackId) => setCurveValueDoc(current, trackId, curveId, index, value));
+  }, [applyCurveOp]);
+
+  const setCurveValueAtTick = useCallback((curveId: string, tick: number, value: number): void => {
+    applyCurveOp((current, trackId) => setCurveValueAtTickDoc(current, trackId, curveId, tick, value));
+  }, [applyCurveOp]);
+
+  const paintCurve = useCallback((curveId: string, fromIndex: number, toIndex: number, value: number): void => {
+    applyCurveOp((current, trackId) => paintCurveDoc(current, trackId, curveId, fromIndex, toIndex, value));
+  }, [applyCurveOp]);
+
+  const paintCurveLine = useCallback((curveId: string, points: readonly CurvePoint[]): void => {
+    applyCurveOp((current, trackId) => paintCurveLineDoc(current, trackId, curveId, points));
+  }, [applyCurveOp]);
+
+  const resizeCurveGrid = useCallback((length: number, fill?: number | ((curveId: string) => number)): void => {
+    applyCurveOp((current, trackId) => resizeCurveGridDoc(current, trackId, length, fill));
+  }, [applyCurveOp]);
+
+  const setCurveStep = useCallback((stepTick: number): void => {
+    applyCurveOp((current, trackId) => setCurveStepDoc(current, trackId, stepTick));
+  }, [applyCurveOp]);
+
+  /** 音频片段写操作公共壳：非法裁剪/拆分转成界面错误。 */
+  const applyAudioOp = useCallback((op: (current: StudioDoc) => StudioDoc): void => {
+    try {
+      const next = op(docRef.current);
+      if (next !== docRef.current) commit(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, [commit]);
+
+  const patchAudioClip = useCallback((trackId: string, clipId: string, patch: AudioClipPatch): void => {
+    applyAudioOp((current) => patchAudioClipDoc(current, trackId, clipId, patch));
+  }, [applyAudioOp]);
+
+  const moveAudioClip = useCallback((trackId: string, clipId: string, startTick: number): void => {
+    applyAudioOp((current) => moveAudioClipDoc(current, trackId, clipId, startTick));
+  }, [applyAudioOp]);
+
+  const trimAudioClip = useCallback((trackId: string, clipId: string, edge: 'start' | 'end', tick: number): void => {
+    applyAudioOp((current) => trimAudioClipDoc(current, trackId, clipId, edge, tick));
+  }, [applyAudioOp]);
+
+  const splitAudioClip = useCallback((trackId: string, clipId: string, atTick: number): void => {
+    applyAudioOp((current) => splitAudioClipDoc(current, trackId, clipId, atTick));
+  }, [applyAudioOp]);
+
+  const removeAudioClip = useCallback((trackId: string, clipId: string): void => {
+    applyAudioOp((current) => removeAudioClipDoc(current, trackId, clipId));
+  }, [applyAudioOp]);
+
+  /** 导入音频文件：解码为单声道资产并登记，作为片段落到活动/首条音频轨（没有则新建一条）。 */
+  const importAudioFile = useCallback(async (file: File, options?: { trackId?: string; startTick?: number }): Promise<void> => {
+    try {
+      const asset = await decodeAudioFile(file, file.name);
+      let next = docRef.current;
+      let trackId = options?.trackId
+        ?? (next.tracks.find((track) => track.id === activeTrackIdRef.current && track.kind === 'audio')?.id
+          ?? next.tracks.find((track) => track.kind === 'audio')?.id);
+      if (!trackId || !next.tracks.some((track) => track.id === trackId && track.kind === 'audio')) {
+        const created = emptyAudioTrack(suggestTrackName(next, 'audio'));
+        next = addTrackDoc(next, created);
+        trackId = created.id;
+      }
+      const startTick = options?.startTick
+        ?? Math.max(0, snapFor(secToTick(playheadRef.current, next.tempo, next.ticksPerBeat)));
+      next = addAudioClip(next, trackId, {
+        assetId: asset.id,
+        name: asset.name,
+        startTick,
+        offsetSec: 0,
+        durationSec: asset.durationSec,
+      });
+      commit(next);
+      activeTrackIdRef.current = trackId;
+      setActiveTrackId(trackId);
+      setSelection(new Set<string>());
+      setEditing(null);
+      setError('');
+      note(`导入音频 ${asset.name}：${asset.durationSec.toFixed(1)}s`);
+    } catch (e) {
+      setError(`音频导入失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [commit, note, snapFor]);
+
+  // ── 文件进出 ──
+  const exportMidi = useCallback((): void => {
+    const current = docRef.current;
+    const track = findVocalTrack(current, activeVocalIdRef.current);
+    const bytes = writeDocMidi(current, track?.id);
+    downloadBlob(new Blob([bytes as unknown as BlobPart], { type: 'audio/midi' }), `${current.name}-${stamp()}.mid`);
+    note(`导出 .mid ${Math.round(bytes.length / 1024)}KB（${track?.notes.length ?? 0} 音符）`);
+  }, [note]);
+
+  const exportWav = useCallback((): void => {
+    const ready = viewsWithStatus.filter((v) => v.audio);
+    if (!ready.length && !audioClips.length) {
+      setError('没有已渲染的段或音频片段可导出');
+      return;
+    }
+    const sampleRate = Math.max(
+      1,
+      ...ready.map((v) => v.audio!.sampleRate),
+      ...audioClips.map((clip) => clip.sampleRate),
+    );
+    const length = Math.max(1, Math.ceil(totalSeconds * sampleRate));
+    const merged = new Float32Array(length);
+    for (const item of ready) {
+      const at = Math.round(item.segment.startSec * sampleRate);
+      const samples = item.audio!.samples;
+      merged.set(samples.subarray(0, Math.min(samples.length, Math.max(0, length - at))), at);
+    }
+    // 音频片段按素材裁剪窗口线性插值重采样到目标采样率，带增益混入
+    for (const clip of audioClips) {
+      const dstStart = Math.round(clip.atSec * sampleRate);
+      if (dstStart >= length) continue;
+      const gain = clip.gain ?? 1;
+      const srcRate = clip.sampleRate;
+      const srcOffset = clip.offsetSec * srcRate;
+      const dstCount = Math.min(Math.round(clip.durationSec * sampleRate), length - dstStart);
+      for (let i = 0; i < dstCount; i += 1) {
+        const i0 = Math.floor(srcOffset + (i / sampleRate) * srcRate);
+        if (i0 >= clip.samples.length) break;
+        const frac = srcOffset + (i / sampleRate) * srcRate - i0;
+        const i1 = Math.min(clip.samples.length - 1, i0 + 1);
+        const value = clip.samples[i0] + (clip.samples[i1] - clip.samples[i0]) * frac;
+        merged[dstStart + i] += value * gain;
+      }
+    }
+    downloadBlob(encodeWav(merged, sampleRate), `${docRef.current.name}-${stamp()}.wav`);
+    note(`导出 .wav ${(length / sampleRate).toFixed(1)}s / ${ready.length} 段${audioClips.length ? ` / ${audioClips.length} 音频片段` : ''}`);
+  }, [viewsWithStatus, audioClips, totalSeconds, note]);
+
+  /** 把已解析的 .mid 候选轨落成可编辑工程（选轨由页面做，解析不丢告警）。 */
+  const applyMidi = useCallback((input: MidiImport, trackIndex?: number): void => {
+    const next = importToDoc(input, input.name || 'imported', trackIndex);
+    const first = next.tracks[0];
+    const count = first?.kind === 'vocal' ? first.notes.length : 0;
+    if (!count) {
+      setError(input.warnings.join('；') || '该轨没有可导入的音符');
+      return;
+    }
+    commit(next);
+    if (first) {
+      activeTrackIdRef.current = first.id;
+      setActiveTrackId(first.id);
+    }
+    setSelection(new Set<string>());
+    stopViewAnim();
+    setViewBase((prev) => ({ ...prev, scrollX: 0 }));
+    seek(0);
+    setError('');
+    for (const warning of input.warnings) note(warning);
+    note(`导入 ${input.name || '未命名'}：${count} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`);
+  }, [commit, seek, note, stopViewAnim]);
+
+  /** 把 .mid 的多条音符轨一次性落成多条人声轨（缺省全部）；同样替换当前工程。 */
+  const applyMidiTracks = useCallback((input: MidiImport, trackIndexes?: readonly number[]): void => {
+    const next = importTracksToDoc(input, input.name || 'imported', trackIndexes);
+    const total = next.tracks.reduce((sum, track) => sum + (track.kind === 'vocal' ? track.notes.length : 0), 0);
+    if (!total) {
+      setError(input.warnings.join('；') || '这些轨没有可导入的音符');
+      return;
+    }
+    commit(next);
+    const first = next.tracks[0];
+    if (first) {
+      activeTrackIdRef.current = first.id;
+      setActiveTrackId(first.id);
+    }
+    setSelection(new Set<string>());
+    stopViewAnim();
+    setViewBase((prev) => ({ ...prev, scrollX: 0 }));
+    seek(0);
+    setError('');
+    for (const warning of input.warnings) note(warning);
+    note(`导入 ${input.name || '未命名'}：${next.tracks.length} 条人声轨 / ${total} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`);
+  }, [commit, seek, note, stopViewAnim]);
+
+  /** 拖拽音素共享边界：换算为所属左侧单元的用户层相对位移比例（三层规划器统一投影）。 */
+  const adjustPhonemeBoundary = useCallback((segmentIndex: number, blockIndex: number, boundarySec: number): void => {
+    const item = viewsWithStatus.find((v) => v.segment.index === segmentIndex);
+    if (!item) return;
+    const boundary = item.boundaries[blockIndex];
+    if (!boundary || boundary.locked || !boundary.ownerCarrierId || !(boundary.refSeconds > 0)) return;
+    const desired = Math.min(Math.max(boundarySec, boundary.minPositionSec), boundary.maxPositionSec);
+    if (Math.abs(desired - boundary.positionSec) < 1e-9) return;
+    const ratio = (desired - boundary.basePositionSec) / boundary.refSeconds;
+    const trackId = activeVocalIdRef.current;
+    let next = ensureItemSyllables(docRef.current, item);
+    try {
+      next = setUserBoundaryOffsets(next, [{
+        carrierId: boundary.ownerCarrierId,
+        key: boundary.key,
+        offsetRatio: Math.abs(ratio) < 1e-12 ? null : ratio,
+      }], trackId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    if (next !== docRef.current) commit(next);
+    const left = item.blocks[blockIndex];
+    const right = item.blocks[blockIndex + 1];
+    note(`段 ${item.segment.index + 1} 音素「${left?.token ?? ''}/${right?.token ?? ''}」边界 ${desired.toFixed(3)}s`);
+  }, [viewsWithStatus, ensureItemSyllables, commit, note]);
+
+  /** 手动触发音素时长预测（音符右键菜单）：整段原子校验后写编辑层，保留用户层相对编辑。 */
+  const predictPhonemes = useCallback(async (noteIds: readonly string[]): Promise<void> => {
+    if (!noteIds.length) return;
+    if (!backend.predictDurations) {
+      setError('当前环境不支持音素时长预测');
+      return;
+    }
+    if (backend.canRender && !backend.canRender(renderConfig)) {
+      setError(backend.renderDisabledReason?.(renderConfig, 'predict') ?? '当前无法调用音素时长预测');
+      return;
+    }
+    const want = new Set(noteIds);
+    const targets = viewsWithStatus.filter((v) => v.groups.some((g) => g.ids.some((id) => want.has(id))));
+    if (!targets.length) {
+      setError('音符尚未进入任何可渲染的段（需要词典就绪或显式音素）');
+      return;
+    }
+    const base = docRef.current;
+    const trackId = activeVocalIdRef.current;
+    let next = base;
+    let touched = 0;
+    for (const item of targets) {
+      if (item.payload.unknown.length) {
+        note(`段 ${item.segment.index + 1} 含未解析音节，已跳过预测`);
+        continue;
+      }
+      try {
+        note(`段 ${item.segment.index + 1} 音素时长预测中…`);
+        const durations = await backend.predictDurations({
+          segment: item.segment,
+          payload: item.payload,
+          config: renderConfig,
+          onEvent: () => {},
+        });
+        const total = item.payload.syllables.reduce((sum, syllable) => sum + syllable.phonemes.length, 0);
+        if (
+          !Array.isArray(durations)
+          || durations.length !== total
+          || durations.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+        ) {
+          note(`段 ${item.segment.index + 1} 预测输出长度或数值非法，已整段跳过`);
+          continue;
+        }
+        let cursor = 0;
+        let valid = true;
+        const slices: Array<{ carrierId: string; durations: number[] }> = [];
+        for (let gi = 0; gi < item.payload.syllables.length; gi += 1) {
+          const syllable = item.payload.syllables[gi]!;
+          const size = syllable.phonemes.length;
+          const piece = durations.slice(cursor, cursor + size);
+          cursor += size;
+          const group = item.groups[gi];
+          if (!group || group.rest) continue;
+          const sum = piece.reduce((acc, value) => acc + value, 0);
+          const carrierId = group.ids[0];
+          if (!carrierId || piece.length !== size || !(sum > 0)) {
+            valid = false;
+            break;
+          }
+          slices.push({ carrierId, durations: piece.map((value) => value / sum * Math.max(0, group.endSec - group.startSec)) });
+        }
+        if (!valid || !slices.length) {
+          note(`段 ${item.segment.index + 1} 预测输出含零和/缺失音节，已整段跳过`);
+          continue;
+        }
+        const working = ensureItemSyllables(next, item);
+        next = applyAutomationDurations(working, slices, trackId);
+        touched += 1;
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        note(`段 ${item.segment.index + 1} 音素时长预测失败`);
+      }
+    }
+    if (docRef.current !== base) {
+      note('预测期间工程被编辑，结果已丢弃');
+      return;
+    }
+    if (!touched) return;
+    commit(next);
+    note(`音素时长预测完成：${touched} 段已写入编辑层，用户层相对编辑保留并继续生效`);
+  }, [viewsWithStatus, backend, renderConfig, ensureItemSyllables, commit, note]);
+
+  const clearStaleAudio = useCallback((): void => {
+    const keep = new Set(viewsWithStatus.map((v) => v.fingerprint));
+    const stale = [...results.keys()].filter((key) => !keep.has(key));
+    setResults((prev) => {
+      const next = new Map(prev);
+      for (const key of stale) next.delete(key);
+      return next;
+    });
+    note(`清出 ${stale.length} 段过期缓存`);
+  }, [viewsWithStatus, results, note]);
+
+  // ── 缩放/滚动入口（滚轮 / 键盘 / 工具栏 / 菜单）：缩放走锚点语义（与原即时版逐条一致），
+  // 并以 scrollX/scrollY: null 接管该轴上可能在途的滚动动画；滚动入口见 scrollBy ──
+
+  /** 时间轴缩放（滚轮）：factor 乘到当前目标上（连续手势合并 retarget），scrollX 不设内容末尾上限。 */
+  const zoomTime = useCallback((factor: number, anchorTick: number, offsetLeft: number): void => {
+    const running = viewAnimRef.current?.time;
+    startViewAnim({
+      time: {
+        target: Math.min(4, Math.max(0.02, (running?.target ?? viewRef.current.pxPerTick) * factor)),
+        cur: running?.cur ?? viewRef.current.pxPerTick,
+        anchorTick,
+        offsetLeft,
+        spanMax: null,
+      },
+      scrollX: null,
+    });
+  }, [startViewAnim]);
+
+  /** 行高缩放（滚轮）：factor 乘到当前目标上，锚点行保持指针下。 */
+  const zoomRows = useCallback((factor: number, anchorMidi: number, offsetTop: number): void => {
+    const running = viewAnimRef.current?.rows;
+    startViewAnim({
+      rows: {
+        target: Math.min(40, Math.max(6, (running?.target ?? viewRef.current.rowHeight) * factor)),
+        cur: running?.cur ?? viewRef.current.rowHeight,
+        anchorMidi,
+        offsetTop,
+      },
+      scrollY: null,
+    });
+  }, [startViewAnim]);
+
+  /** 视口中心锚定的连续缩放（±0.5 档/次，因子 2^±0.5）；网格宽度由 PianoRoll 同步。 */
+  const zoom = useCallback((direction: 1 | -1): void => {
+    const { gridW } = rollViewportRef.current;
+    const prev = viewRef.current;
+    const running = viewAnimRef.current?.time;
+    startViewAnim({
+      time: {
+        target: Math.min(4, Math.max(0.02, (running?.target ?? prev.pxPerTick) * Math.pow(2, direction * 0.5))),
+        cur: running?.cur ?? prev.pxPerTick,
+        anchorTick: (prev.scrollX + gridW / 2) / prev.pxPerTick,
+        offsetLeft: gridW / 2,
+        spanMax: activeSpanTickOf(docRef.current, activeTrackIdRef.current),
+      },
+      scrollX: null,
+    });
+  }, [startViewAnim]);
+
+  /** Ctrl+0：时间轴复位到默认比例（视口中心锚定，不设内容末尾上限，与原语义一致）。 */
+  const resetZoom = useCallback((): void => {
+    const { gridW } = rollViewportRef.current;
+    const prev = viewRef.current;
+    startViewAnim({
+      time: {
+        target: DEFAULT_PX_PER_TICK,
+        cur: viewAnimRef.current?.time?.cur ?? prev.pxPerTick,
+        anchorTick: (prev.scrollX + gridW / 2) / prev.pxPerTick,
+        offsetLeft: gridW / 2,
+        spanMax: null,
+      },
+      scrollX: null,
+    });
+  }, [startViewAnim]);
+
+  /** 滚轮滚动动画：目标位置按事件累积（base 取在途 target，快滚不丢档），rAF 逼近，逐帧按视口 clamp。
+   *  拖拽平移不经此入口（保持即时跟手）；缩放入口以 scrollX/scrollY: null 接管该轴。 */
+  const scrollBy = useCallback((dx: number, dy: number): void => {
+    const { gridW, gridH } = rollViewportRef.current;
+    const prev = viewRef.current;
+    const running = viewAnimRef.current;
+    const patch: { scrollX?: ScrollAxisAnim; scrollY?: ScrollAxisAnim } = {};
+    if (dx) {
+      const maxX = Math.max(0, activeSpanTickOf(docRef.current, activeTrackIdRef.current) * prev.pxPerTick - gridW);
+      patch.scrollX = {
+        cur: running?.scrollX?.cur ?? prev.scrollX,
+        target: Math.max(0, Math.min(maxX, (running?.scrollX?.target ?? prev.scrollX) + dx)),
+      };
+    }
+    if (dy) {
+      const maxY = Math.max(0, 128 * prev.rowHeight - gridH);
+      patch.scrollY = {
+        cur: running?.scrollY?.cur ?? prev.scrollY,
+        target: Math.max(0, Math.min(maxY, (running?.scrollY?.target ?? prev.scrollY) + dy)),
+      };
+    }
+    if (patch.scrollX || patch.scrollY) startViewAnim(patch);
+  }, [startViewAnim]);
+
+  const cycleSnap = useCallback((): void => {
+    setViewBase((prev) => ({ ...prev, snap: SNAPS[(SNAPS.indexOf(prev.snap) + 1 + SNAPS.length) % SNAPS.length] }));
+  }, []);
+
+  return {
+    doc,
+    notes,
+    activeTrackId: activeTrack?.id ?? '',
+    activeTrack,
+    activeVocal,
+    activeAudio,
+    curves: activeCurves,
+    audioClips,
+    view,
+    setView: setViewBase,
+    selection,
+    setSelection,
+    editing,
+    setEditing,
+    timeline,
+    dropped,
+    segments,
+    views: viewsWithStatus,
+    targetKeys,
+    selectionSpan,
+    syllableByNote: layout.syllableByNote,
+    groupByNote: layout.groupByNote,
+    unknownNotes: layout.unknownNotes,
+    unknownLyrics,
+    totalSeconds,
+    playhead,
+    playing,
+    progress,
+    rendering,
+    playbackMissingCount,
+    summary,
+    status: () => summary,
+    error,
+    setError,
+    log,
+    lexicon,
+    resolverReady,
+    configError,
+    hasSynth,
+    canRender,
+    commit,
+    apply,
+    undo,
+    redo,
+    canUndo: past.length > 0,
+    canRedo: future.length > 0,
+    createNote,
+    moveSelection,
+    patchLyric,
+    patchPinyin,
+    patchText,
+    fillLyrics,
+    advanceEditing,
+    removeSelection,
+    removeNotes,
+    nudgeSelection,
+    selectBox,
+    toggleNote,
+    resizeNote: (id: string, endTick: number): void => {
+      const trackId = activeVocalIdRef.current;
+      commit(resizeNoteOp(docRef.current, id, endTick, trackId));
+      const resized = (findVocalTrack(docRef.current, trackId)?.notes ?? []).find((item) => item.id === id);
+      if (resized) drawLengthRef.current = resized.length;
+    },
+    patchNotes: (ids: ReadonlySet<string>, fn: (note: StudioNote) => StudioNote) => commit(mapNotes(docRef.current, ids, fn, activeVocalIdRef.current)),
+    mergeGroups,
+    splitGroups: () => commit(splitSelection(docRef.current, new Set(selection), activeVocalIdRef.current)),
+    setActiveTrack,
+    addVocalTrack,
+    addAudioTrack,
+    renameTrack,
+    removeTrack,
+    reorderTrack,
+    addCurve,
+    removeCurve,
+    setCurveValues,
+    setCurveValue,
+    setCurveValueAtTick,
+    paintCurve,
+    paintCurveLine,
+    resizeCurveGrid,
+    setCurveStep,
+    importAudioFile,
+    patchAudioClip,
+    moveAudioClip,
+    trimAudioClip,
+    splitAudioClip,
+    removeAudioClip,
+    snapFor,
+    zoom,
+    zoomTime,
+    zoomRows,
+    resetZoom,
+    scrollBy,
+    stopViewAnim,
+    setRollViewport: (next: { gridW: number; gridH: number }): void => {
+      rollViewportRef.current = next;
+      setRollViewportState(next);
+    },
+    rollViewport,
+    cycleSnap,
+    cancelRender,
+    autoPrewarm,
+    setAutoPrewarm,
+    awaitingSegment: awaitSeg,
+    paused,
+    play,
+    pause,
+    stop,
+    seek,
+    audition: (midi: number) => getStudioPlayer().audition(midi),
+    noteOn: (midi: number) => getStudioPlayer().noteOn(midi),
+    noteOff: () => getStudioPlayer().noteOff(),
+    setTempo,
+    exportMidi,
+    applyMidi,
+    applyMidiTracks,
+    exportWav,
+    adjustPhonemeBoundary,
+    predictPhonemes,
+    clearStaleAudio,
+    candidatesOf: (lyric: string) => backend.pinyinCandidates?.(lyric) ?? [],
+  };
+}
+
+export type Studio = ReturnType<typeof useScoreEditor>;

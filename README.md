@@ -1,0 +1,205 @@
+# @yungui/omni-score
+
+中性乐谱工程文档与 Web 钢琴窗编辑器。纯文档内核与 React 编辑器分层导出，不绑定认证、网络、词典或合成协议——宿主通过 `EditorBackend` 注入这些能力。
+
+## 包入口
+
+| 入口 | 内容 | 运行环境 |
+|---|---|---|
+| `@yungui/omni-score` | 文档模型、编辑原语、时间轴解析/切段、音素时长计划、MIDI 导入导出、段载荷构建、规范指纹 | 纯 JS，零 React / DOM / 网络依赖 |
+| `@yungui/omni-score/react` | `ScoreEditor`、`useScoreEditor`、`PianoRoll`、`PianoOverview`、渲染队列、WebAudio 播放层 | React + Konva + WebAudio（宿主提供 peer） |
+| `@yungui/omni-score/style.css` | 编辑器样式（`.os-*` 类 + `--os-*` 主题变量默认值） | 浏览器 |
+
+## 文档模型（`ScoreDoc` / `StudioDoc` v2）
+
+```ts
+interface StudioDoc {
+  version: 2;           // 持久化格式版本标识
+  name: string;
+  tempo: number;        // BPM
+  ticksPerBeat: number; // PPQ（缺省 480）
+  tracks: StudioTrack[];
+}
+
+type StudioTrack = VocalTrack | AudioTrack;
+
+interface VocalTrack {
+  id: string;
+  kind: 'vocal';
+  name: string;
+  /** 轨道缺省语言（低于 syllable.language，高于编辑器/选项缺省） */
+  language?: string;
+  notes: StudioNote[];
+  /** 参数曲线：所有曲线共享 tick 网格 { stepTick, curves: { id, values }[] } */
+  curves: VocalCurves;
+}
+
+interface AudioTrack {
+  id: string;
+  kind: 'audio';
+  name: string;
+  /** 音频片段：只引用宿主资产 assetId，不内嵌 PCM */
+  clips: AudioClip[];
+}
+
+interface StudioNote {
+  id: string;
+  start: number;        // 起始 tick
+  length: number;       // 长度 tick
+  midi: number;
+  lyric: string;        // 显示标签 / G2P 输入；空字符串且无 syllable 音素 = 休止（不再截成单字）
+  pinyin: string;       // 发音覆写；空 = 由宿主 G2P 解析
+  groupId: string;      // 拖音合并：同组相邻音符共用一个音节
+  /** 结构化音节（只挂在组首载体）；phonemes 非空即视为有发音 */
+  syllable?: SyllableSpec;
+}
+
+interface SyllableSpec {
+  phonemes: string[];           // 有序音素 token；有效发音单元要求非空
+  language?: string;            // 单元默示语言（带 lang/ 前缀的 token 由宿主按前缀解析）
+  automation?: PhonemeAutomationLayer; // 编辑层：绝对秒 + token/显式语言签名
+  user?: PhonemeUserLayer;             // 用户层：稀疏边界位移比例 + 签名
+}
+
+interface PhonemeAutomationLayer {
+  durations: number[];
+  signature: string;            // phonemeUnitSignature(phonemes, language)
+}
+
+interface PhonemeUserLayer {
+  /** 边界键（内部音素下标字符串 / 跨音节共享键 'next'）→ 偏移秒 / 左侧单元当前 unitSeconds */
+  offsets: Record<string, number>;
+  signature: string;
+}
+```
+
+- 位置用 tick 表达，绝对秒由 `tempo` / `ticksPerBeat` 折算。
+- 参数曲线 `VocalCurves` 的网格点数由各曲线 `values.length` 推导（`curveGridLength`），持久化结构中不再单独存 `length`。
+- `resolveTimeline` 会剔除重叠音符、补空隙休止，再经 `splitSegments` 切成无绝对位置的渲染段。
+- `buildSegmentPayload` 产出纯契约载荷（`syllables` / `members` / `unknown` / `effective` / `headPadSeconds` / `tailPadSeconds` / `curves`），不含任何合成协议字段；UI 派生视图 `groups` / `blocks` 由 `groupViews` / `phonemeBlocks` 单独计算（React 层挂在 `SegmentView` 上），不参与默认指纹。
+
+### 结构化音节与三层音素时长
+
+`omni-score` 不做 G2P，也不绑定具体语言：宿主可直接写 `note.syllable.phonemes`，也可把 `EditorBackend.resolveSyllable` 作为可选发音生产者（显式音素优先，命中时不调用 resolver）。语言优先级为 `syllable.language ?? track.language ?? options.language ?? 'zh'`，并进入默认指纹。
+
+三层模型把“自动先验 / 宿主编辑 / 用户微调”分开存储：
+
+| 层 | 存储 | 说明 |
+|---|---|---|
+| 原始层 | 不落盘，纯派生 | `defaultUnitDurations(unitSeconds, count)` 20% 保底规则；`unitSeconds` 为音节成员音符秒和 |
+| 编辑层 | `syllable.automation = { durations, signature }` | 绝对秒数组 + token/显式语言签名；签名失配失效回原始层；宿主重写不自动清用户层 |
+| 用户层 | `syllable.user = { offsets, signature }` | 稀疏边界位移比例（偏移秒 / 左侧单元当前 `unitSeconds`）；音节内部边界只转移相邻音素，跨音节键 `'next'` 只改相邻两音素 |
+
+段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`，保证段内总时长严格守恒、所有时长有限非负，并返回边界元数据供编辑器拖拽预览与提交共用。与休止相邻的边界锁定。
+
+宿主/工具写接口（均为纯函数）：
+
+- `applySyllableUnits(doc, inputs, trackId?)`：批量写入 `{ noteIds, phonemes, language?, label? }`，写入组首载体；校验非空 token、同组、完整覆盖连续拖音组；签名不变保留有效编辑/用户层，首音素或显式语言变化时清理前一相邻单元的 `'next'` 偏移。
+- `applyAutomationDurations(doc, slices, trackId?)`：写 `{ carrierId, durations, signature? }` 到编辑层；整批原子校验（长度、有限非负、总和 > 0、签名匹配），保留用户层。
+- `setUserBoundaryOffsets(doc, edits, trackId?)`：稀疏写 `{ carrierId, key, offsetRatio }`；`null` 或绝对值 `< 1e-12` 删除键；拒绝越界键和非有限值。
+- `clearUserPhonemeOffsets(doc, carrierIds?, trackId?)`：显式重置用户层，不影响编辑层。
+- `phonemeUnitSignature(phonemes, language?)`：确定性 token/显式语言签名。
+
+直接传音素示例：
+
+```ts
+import { applySyllableUnits, applyAutomationDurations, phonemeUnitSignature } from '@yungui/omni-score';
+
+const phonemes = ['en/h', 'en/e', 'en/l', 'en/oʊ'];
+let next = applySyllableUnits(doc, [{ noteIds: [note.id], phonemes, language: 'en', label: 'hello' }]);
+// 可选：宿主自动化写入编辑层（绝对秒；签名随 token/显式语言变化自动失效）
+next = applyAutomationDurations(next, [{
+  carrierId: note.id,
+  durations: [0.08, 0.12, 0.1, 0.2],
+  signature: phonemeUnitSignature(phonemes, 'en'),
+}]);
+```
+
+旧版 JSON 的 `note.phonemes: { auto?, edited? }` 仅做运行时兼容读取（按 `legacyPlan` 迁移为下层比例/用户边界比例后走同一投影），新数据只写 `note.syllable`；`setLyric` / `setPinyin` 会清空整组旧 `syllable`，且歌词保留完整 `trim()` 文本不再截成单码点。`mergeSelection` / `splitSelection` 把保留的 `syllable` 归并到组首载体，并按组预算变化等比重建编辑层、保留用户层比例。
+
+## 使用示例
+
+```tsx
+'use client';
+import dynamic from 'next/dynamic';
+import '@yungui/omni-score/style.css';
+import { useMemo } from 'react';
+
+const ScoreEditor = dynamic(() => import('@yungui/omni-score/react').then((m) => m.ScoreEditor), { ssr: false });
+
+export default function Page() {
+  const backend = useMemo(() => ({
+    // 可选：仅在需要由宿主 G2P 解析无显式 syllable.phonemes 的音符时提供
+    resolveSyllable(lyric: string, pinyin: string) {
+      // 同步发音解析：返回 { pinyin, tokens, unknown }
+      return { pinyin: pinyin || lyric, tokens: ['a'], unknown: !pinyin && !lyric };
+    },
+    async renderSegment({ segment, payload, config, signal, onEvent }) {
+      onEvent({ stage: 'render', status: 'running' });
+      // 用 payload 组装宿主自己的请求契约，返回波形
+      return { samples: new Float32Array(0), sampleRate: 44100 };
+    },
+  }), []);
+
+  return <ScoreEditor backend={backend} renderConfig={{}} />;
+}
+```
+
+### `EditorBackend`
+
+| 方法 | 必需 | 说明 |
+|---|---|---|
+| `resolveSyllable(lyric, pinyin)` | 否 | 同步发音解析；显式 `syllable.phonemes` 模式下可不提供；未就绪时返回 `unknown: true` 即可 |
+| `pinyinCandidates?(lyric)` | 否 | 多音字候选（歌词编辑器显示） |
+| `prepareVoice?(voiceId, language, report)` | 否 | 声库/词典准备；`voiceId` 或 `language` 变化时调用，上报进度与就绪态 |
+| `validateConfig?(config)` | 否 | 配置校验，返回错误文案或 `null` |
+| `canRender?(config)` | 否 | 当前是否允许生成音频 / 音素时长预测 |
+| `renderDisabledReason?(config, kind)` | 否 | 不可渲染时的提示文案 |
+| `renderSegment?(input)` | 否 | 段渲染；缺席即纯编辑模式 |
+| `predictDurations?(input)` | 否 | 音素时长预测，返回段内逐音素秒（不含边沿 SP） |
+| `fingerprint?(input)` | 否 | 段缓存键；缺省用 `defaultFingerprint(payload, config)` |
+
+`input` 为 `{ segment, payload, config, signal, onEvent }`，`payload` 是中立段载荷。`renderSegment` 返回 `{ samples, sampleRate, log? }`。
+
+### `ScoreEditor` 主要 props
+
+- `backend`：宿主适配器（必填）。
+- `initialDoc` / `doc` / `onDocChange`：非受控或受控文档。
+- `voiceId` / `language`：变化时触发 `backend.prepareVoice`。
+- `renderConfig`：宿主自有渲染配置，原样透传给 `backend` 并参与默认指纹。
+- `renderSettingsSlot`：工具栏抽屉“渲染”分组的宿主自定义设置（声库/音色/步数等）。
+- `curvePresets`：宿主预置参数曲线描述（`id` / `label` / `min` / `max` / `value` / `color`），用于曲线 lane 的值域、默认值与快捷添加。
+- `restSplitSeconds`：断段休止阈值（秒），缺省 `0.2`。
+- `storagePrefix`：本地偏好键前缀（预渲染开关），缺省 `omni-score`。
+- `hostError`：宿主侧错误提示（与编辑器错误一起浮层显示）。
+
+## 主题
+
+编辑器内部所有颜色走 `--os-*` 自定义属性并带深色默认值；宿主可在容器或祖先上覆盖同名变量接入自己的双主题：
+
+```css
+.studio-host {
+  --os-bg-surface: var(--bg-surface);
+  --os-border-strong: var(--border-strong);
+  --os-text-primary: var(--text-primary);
+  --os-accent-cyan: var(--accent-cyan);
+  /* ... */
+}
+```
+
+可用变量：`--os-bg-surface` `--os-bg-elevated` `--os-bg-input` `--os-bg-chip` `--os-bg-glass` `--os-border-subtle` `--os-border-strong` `--os-text-primary` `--os-text-secondary` `--os-text-muted` `--os-accent-cyan` `--os-accent-emerald` `--os-accent-amber` `--os-accent-rose` `--os-tone-cyan` `--os-tone-cyan-soft` `--os-shadow-elevated` `--os-canvas`。
+
+## 依赖边界与脚本
+
+- 运行时依赖：`midi-file`（MIDI 解析/导出）。
+- peerDependencies（全部 optional，由宿主提供）：`react`、`react-dom`、`konva`、`react-konva`。
+- 包内不出现 `fetch`、`/v1/`、认证、词典或 `pinyin-pro`。
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+发布流程：先 `pnpm build && pnpm test`，再发布到 npm；宿主以版本号依赖接入（开发期可用 `file:` / `link:` 本地联调）。
