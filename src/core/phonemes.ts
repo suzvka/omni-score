@@ -306,10 +306,17 @@ export function planPhonemeDurations(units: readonly PhonemePlanInputUnit[]): Se
 
     for (let b = 0; b < boundaryCount; b += 1) {
       const seed = seeds[b]!;
+      const pos = projected[b]!;
       const prevPos = b > 0 ? projected[b - 1]! : runStart;
       const nextPos = b + 1 < boundaryCount ? projected[b + 1]! : runStart + runSeconds;
-      const minPositionSec = prevPos + minDur;
-      const maxPositionSec = Math.max(minPositionSec, nextPos - minDur);
+      const rawMin = prevPos + minDur;
+      const rawMax = Math.max(rawMin, nextPos - minDur);
+      // 下一边界若正被左邻顶起（desired < projected），拖动当前边界会连带释放它；
+      // 为保证范围内任意位置只转移相邻两音素时长、其余边界纹丝不动，钉在当前点。
+      const nextSeed = b + 1 < boundaryCount ? seeds[b + 1]! : undefined;
+      const nextDesired = nextSeed ? runStart + nextSeed.baseLocalSec + nextSeed.ratio * nextSeed.refSeconds : nextPos;
+      const minPositionSec = nextDesired < nextPos - 1e-9 ? pos : rawMin;
+      const maxPositionSec = nextDesired < nextPos - 1e-9 ? pos : Math.max(minPositionSec, rawMax);
       editable.set(seed.globalIndex, {
         ownerCarrierId: seed.ownerCarrierId,
         key: seed.key,

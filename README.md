@@ -77,7 +77,7 @@ interface PhonemeUserLayer {
 - 参数曲线 `VocalCurves` 的网格点数由各曲线 `values.length` 推导（`curveGridLength`），持久化结构中不再单独存 `length`。
 - `resolveTimeline` 会剔除重叠音符、补空隙休止，再经 `splitSegments` 切成无绝对位置的渲染段。
 - `buildSegmentPayload` 产出纯契约载荷（`syllables` / `members` / `unknown` / `effective` / `headPadSeconds` / `tailPadSeconds` / `curves`），不含任何合成协议字段；UI 派生视图 `groups` / `blocks` 由 `groupViews` / `phonemeBlocks` 单独计算（React 层挂在 `SegmentView` 上），不参与默认指纹。
-- 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：宿主组装逐音素 state 时调用 `buildPhrasePhonemeLayout(segment.notes, payload)`，内部按 DS 词（韵母开词、声母随前词）分组，使头 SP 词收首声母、韵母精确落在主音符拍点，且逐词音素时长之和等于该词音符预算；渲染后宿主用 `cropEdgeSamples` 裁回段长，时长预测结果用 `trimEdgePhonemes` 去掉每侧一个边距 SP。
+- 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：宿主组装逐音素 state 时调用 `buildPhrasePhonemeLayout(segment.notes, payload)`，内部按 DS 词（韵母开词、声母随前词）分组，使头 SP 词收首声母、韵母精确落在主音符拍点，且逐词音素时长之和等于该词音符预算。钢琴窗默认音素条 `phrasePhonemeBlocks`（及编辑器 `views[].blocks`/`boundaries` 同源函数 `phrasePhonemeLane`）复用同一词时间线（未垫音素块 1:1 对应 `payload.syllables`，首声母 `startSec < 0` 在音符起点前、韵母起点为音符起点）。边界拖拽由 `planPhraseBoundaryOffset` 把 DS 词时间线目标位置换算为用户层偏移：跨词边界（韵母拍点）锁定，词内边界拖动只转移相邻两音素时长，松手落点与预览一致且不动其余块。要让拍点前声母真正被播出来，宿主渲染返回波形应保留头边距（裁尾边距即可），并在 `SegmentRenderResult` 返回 `offsetSec: -headPadSeconds`（缺省 `0` 向后兼容已裁好段体的宿主），编辑器排程与导出会按 `startSec + offsetSec` 落位；时长预测结果用 `trimEdgePhonemes` 去掉每侧一个边距 SP。
 - 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
 
 ### 结构化音节与三层音素时长
@@ -92,7 +92,7 @@ interface PhonemeUserLayer {
 | 编辑层 | `syllable.automation = { durations, signature }` | 绝对秒数组 + token/显式语言签名；签名失配失效回原始层；宿主重写不自动清用户层 |
 | 用户层 | `syllable.user = { offsets, signature }` | 稀疏边界位移比例（偏移秒 / 左侧单元当前 `unitSeconds`）；音节内部边界只转移相邻音素，跨音节键 `'next'` 只改相邻两音素 |
 
-段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`，保证段内总时长严格守恒、所有时长有限非负，并返回边界元数据供编辑器拖拽预览与提交共用。与休止相邻的边界锁定。
+段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`，保证段内总时长严格守恒、所有时长有限非负，并返回计划时间线上的边界元数据（与休止相邻的边界锁定）；编辑器音素行的展示与拖拽边界以 DS 词时间线的 `phrasePhonemeLane` / `planPhraseBoundaryOffset` 为准。
 
 宿主/工具写接口（均为纯函数）：
 

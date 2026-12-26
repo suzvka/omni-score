@@ -265,13 +265,12 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       const livePos = bi >= 0 && boundary && !boundary.locked
         ? Math.min(Math.max(live!.sec, boundary.minPositionSec), boundary.maxPositionSec)
         : null;
-      const totalSec = blocks.reduce((sum, block) => sum + block.durSec, 0);
-      let startSec = 0;
+      let startSec = blocks[0]?.startSec ?? 0;
       for (let i = 0; i < blocks.length; i += 1) {
         const block = blocks[i]!;
         const baseEnd = i < blocks.length - 1
           ? item.boundaries[i]?.positionSec ?? startSec + block.durSec
-          : totalSec;
+          : block.startSec + block.durSec;
         const endSec = i === bi && livePos !== null ? livePos : baseEnd;
         cells.push({
           from: offset(item.segment.startTick, startSec),
@@ -1358,6 +1357,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
           {!studio.resolverReady && notes.some((note) => note.lyric.trim() !== '' && !note.syllable) && (
             <Text text="词典未就绪：无显式音素的歌词待声库加载" x={LEFT + 6} y={size.h - LANE_H + 8} fontSize={10} fill="#5d6776" fontFamily="system-ui, sans-serif" listening={false} />
           )}
+          <Group clipX={LEFT} clipY={size.h - LANE_H} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={LANE_H}>
           {phonemeCells.map((cell, i) => {
             const from = xOf(cell.from);
             const width = (cell.to - cell.from) * px;
@@ -1392,6 +1392,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
               </Group>
             );
           })}
+          </Group>
           {/* 拖动中的边界高亮线 + 手柄悬停提示线 */}
           {draggingBoundary !== null && (
             <Rect x={xOf(draggingBoundary) - 1} y={size.h - LANE_H} width={2} height={LANE_H} fill={PHONEME_COLOR.activeLine} listening={false} />

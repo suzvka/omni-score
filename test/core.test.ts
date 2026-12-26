@@ -8,6 +8,7 @@ import {
   REST_PHONEME,
   buildPhrasePhonemeLayout,
   buildSegmentPayload,
+  buildSegmentPayloadDetailed,
   cropEdgeSamples,
   defaultFingerprint,
   deleteNotes,
@@ -19,6 +20,10 @@ import {
   mergeSelection,
   notesInBox,
   phonemeBlocks,
+  phrasePhonemeBlocks,
+  phrasePhonemeLane,
+  planPhraseBoundaryOffset,
+  setUserBoundaryOffsets,
   phonemeUnitSignature,
   playbackWindow,
   resolveTimeline,
@@ -285,6 +290,184 @@ describe('edge padding helpers', () => {
     ]);
     expect(layout.notes[1]!.duration + layout.notes[2]!.duration).toBeCloseTo(0.5, 9);
     expect(layout.phonemeDurations.reduce((sum, v) => sum + v, 0)).toBeCloseTo(1.0, 9);
+  });
+});
+
+describe('phrasePhonemeBlocks', () => {
+  it('首声母在音符起点之前、韵母精确对齐首音符拍点，后续声母收于下一拍前', () => {
+    const a = { ...mk(480, 480, 60, '心'), pinyin: 'xin', syllable: { phonemes: ['x', 'in'], language: 'zh' } };
+    const b = { ...mk(960, 480, 62, '跳'), pinyin: 'tiao', syllable: { phonemes: ['t', 'iao'], language: 'zh' } };
+    const [segment] = splitSegments(resolveTimeline(studioDoc(a, b), FULL.from, FULL.to), 1);
+    const payload = buildSegmentPayload(segment!, undefined);
+    const groups = groupViews(segment!, payload.syllables, payload.members);
+    const blocks = phrasePhonemeBlocks(groups, segment!.notes, payload);
+    expect(blocks.map((blk) => blk.token)).toEqual(['x', 'in', 't', 'iao']);
+    expect(blocks).toHaveLength(4);
+    // 首声母 x 完全位于音符起点（段体相对 0）之前，且恰好收在拍点上
+    expect(blocks[0]!.startSec).toBeLessThan(0);
+    expect(blocks[0]!.startSec + blocks[0]!.durSec).toBeCloseTo(0, 9);
+    // 韵母 in 起点精确对齐音符起点 0
+    expect(blocks[1]!.startSec).toBeCloseTo(0, 9);
+    // 下一音节声母 t 随前词结束于跳音符起点之前；韵母 iao 对齐跳音符起点
+    const secondStart = segment!.notes[1]!.startSec;
+    expect(blocks[2]!.startSec + blocks[2]!.durSec).toBeCloseTo(secondStart, 9);
+    expect(blocks[3]!.startSec).toBeCloseTo(secondStart, 9);
+    // 最后一个未垫音素收在段体末（段尾 SP 不挤进未垫序列）
+    expect(blocks[3]!.startSec + blocks[3]!.durSec).toBeCloseTo(segment!.endSec - segment!.startSec, 9);
+  });
+});
+
+describe('DS 词时间线音素边界拖拽（松手落点 = 预览落点）', () => {
+  function phraseFixture() {
+    const a = {
+      ...mk(480, 960, 60, '先'), pinyin: 'xian', groupId: 'ga',
+      syllable: { phonemes: ['zh/x', 'zh/ian'], language: 'zh' },
+    };
+    const b = {
+      ...mk(1440, 480, 62, '扫'), pinyin: 'sao', groupId: 'gb',
+      syllable: { phonemes: ['zh/s', 'zh/t', 'zh/ao'], language: 'zh' },
+    };
+    const c = {
+      ...mk(1920, 720, 64, '好'), pinyin: 'hao', groupId: 'gc',
+      syllable: { phonemes: ['zh/h', 'zh/ao'], language: 'zh' },
+    };
+    return { doc: studioDoc(a, b, c), ids: [a.id, b.id, c.id] };
+  }
+
+  function readLane(doc: StudioDoc) {
+    const [segment] = splitSegments(resolveTimeline(doc, FULL.from, FULL.to), 10);
+    const detailed = buildSegmentPayloadDetailed(segment!, undefined, { language: 'zh' });
+    const groups = groupViews(segment!, detailed.payload.syllables, detailed.payload.members);
+    const lane = phrasePhonemeLane(groups, segment!.notes, detailed.payload, detailed.plan, { language: 'zh' });
+    return { segment: segment!, payload: detailed.payload, plan: detailed.plan, groups, ...lane };
+  }
+
+  function commitOffset(doc: StudioDoc, trackId: string | undefined, lane: ReturnType<typeof readLane>, index: number, desired: number): StudioDoc {
+    const edit = planPhraseBoundaryOffset(
+      lane.groups, lane.segment.notes, lane.payload, lane.plan, index, desired, { language: 'zh' },
+    );
+    expect(edit).not.toBeNull();
+    return setUserBoundaryOffsets(doc, [edit!], trackId);
+  }
+
+  it('词内边界可拖、拍点上的跨词韵母边界锁定；松手落点精确且只改相邻两音素', () => {
+    const { doc } = phraseFixture();
+    const lane = readLane(doc);
+    // 音素序列：x, ian, s, t, ao, h, ao（7 个未垫块、6 条边界）
+    expect(lane.blocks.map((b) => b.token)).toEqual(['zh/x', 'zh/ian', 'zh/s', 'zh/t', 'zh/ao', 'zh/h', 'zh/ao']);
+    // 词0=[SP,x] → 词1=[ian,s,t] → 词2=[ao,h] → 词3=[ao]（尾SP独立成词）。
+    // 词内可拖边界为 1（ian|s）、2（s|t）、4（ao|h）；跨词拍点边界 0、3、5 锁定。
+    expect(lane.boundaries.map((b) => b.locked)).toEqual([true, false, false, true, false, true]);
+
+    const originalStarts = lane.blocks.map((b) => b.startSec);
+    // 韵母起点精确对齐主音符拍点（段内相对秒）
+    expect(lane.blocks[1]!.startSec).toBeCloseTo(0, 9);
+    expect(lane.blocks[4]!.startSec).toBeCloseTo(lane.segment.notes[1]!.startSec, 9);
+    expect(lane.blocks[6]!.startSec).toBeCloseTo(lane.segment.notes[2]!.startSec, 9);
+
+    for (const index of [1, 2, 4]) {
+      const { minPositionSec, maxPositionSec, positionSec } = lane.boundaries[index]!;
+      expect(maxPositionSec - minPositionSec).toBeGreaterThan(0.01);
+      expect(minPositionSec).toBeLessThanOrEqual(positionSec);
+      expect(positionSec).toBeLessThanOrEqual(maxPositionSec);
+      for (const frac of [0, 0.17, 0.5, 0.83, 1]) {
+        const desired = minPositionSec + (maxPositionSec - minPositionSec) * frac;
+        const nextDoc = commitOffset(doc, 'v1', lane, index, desired);
+        const next = readLane(nextDoc);
+        const movedEnd = next.blocks[index]!.startSec + next.blocks[index]!.durSec;
+        expect(movedEnd).toBeCloseTo(desired, 8);
+        expect(next.blocks[index + 1]!.startSec).toBeCloseTo(desired, 8);
+        // 除 i、i+1 外所有块的位置与时长严格不变
+        for (let j = 0; j < lane.blocks.length; j += 1) {
+          if (j === index || j === index + 1) continue;
+          expect(next.blocks[j]!.startSec).toBeCloseTo(originalStarts[j]!, 9);
+          expect(next.blocks[j]!.durSec).toBeCloseTo(lane.blocks[j]!.durSec, 9);
+        }
+        // 右音素尾端不动，整段总时长守恒
+        expect(next.blocks[index + 1]!.startSec + next.blocks[index + 1]!.durSec)
+          .toBeCloseTo(lane.blocks[index + 1]!.startSec + lane.blocks[index + 1]!.durSec, 9);
+        expect(next.payload.effective.reduce((s, v) => s + v, 0))
+          .toBeCloseTo(lane.payload.effective.reduce((s, v) => s + v, 0), 9);
+        // 渲染 state 的 phonemeDurations 与界面块时长 1:1 同源
+        const renderLayout = buildPhrasePhonemeLayout(next.segment.notes, next.payload, { language: 'zh' });
+        const audioDurs = trimEdgePhonemes(
+          renderLayout.phonemeDurations,
+          renderLayout.headPadSeconds > 0 ? 1 : 0,
+          renderLayout.tailPadSeconds > 0 ? 1 : 0,
+        )!;
+        next.blocks.forEach((blk, j) => expect(audioDurs[j]!).toBeCloseTo(blk.durSec, 9));
+      }
+    }
+  });
+
+  it('连续多次大幅拖动再拖回原位：无累积漂移、偏离随位移线性且不放大', () => {
+    const { doc } = phraseFixture();
+    const lane = readLane(doc);
+    const index = 1;
+    const initialPos = lane.boundaries[index]!.positionSec;
+
+    // 在远离原位的大偏移点之间反复切换
+    const targets = [
+      lane.boundaries[index]!.maxPositionSec,
+      lane.boundaries[index]!.minPositionSec,
+      initialPos + 0.15,
+      initialPos - 0.08,
+      initialPos,
+    ];
+    let currentDoc = doc;
+    for (const target of targets) {
+      const prev = readLane(currentDoc);
+      const desired = Math.min(Math.max(target, prev.boundaries[index]!.minPositionSec), prev.boundaries[index]!.maxPositionSec);
+      currentDoc = commitOffset(currentDoc, 'v1', prev, index, desired);
+      const next = readLane(currentDoc);
+      const landed = next.blocks[index]!.startSec + next.blocks[index]!.durSec;
+      expect(landed).toBeCloseTo(desired, 8);
+      // 每次只动相邻两块
+      for (let j = 0; j < prev.blocks.length; j += 1) {
+        if (j === index || j === index + 1) continue;
+        expect(next.blocks[j]!.startSec).toBeCloseTo(prev.blocks[j]!.startSec, 9);
+      }
+    }
+    // 回到原位后用户层键被清理、音素条完全复位
+    const restored = readLane(currentDoc);
+    restored.blocks.forEach((blk, j) => {
+      expect(blk.startSec).toBeCloseTo(lane.blocks[j]!.startSec, 8);
+      expect(blk.durSec).toBeCloseTo(lane.blocks[j]!.durSec, 8);
+    });
+    const editedNotes = notesOf(currentDoc);
+    for (const note of editedNotes) expect(note.syllable?.user).toBeUndefined();
+
+    // 同一起点上移动 Δ 与 2Δ：实际边界位移严格为 Δ 与 2Δ（偏离不随移动幅度放大）
+    for (const delta of [0.03, 0.06, 0.12]) {
+      const target = Math.min(Math.max(initialPos + delta, lane.boundaries[index]!.minPositionSec), lane.boundaries[index]!.maxPositionSec);
+      const moved = readLane(commitOffset(doc, 'v1', lane, index, target));
+      expect(moved.blocks[index]!.startSec + moved.blocks[index]!.durSec - initialPos).toBeCloseTo(target - initialPos, 8);
+    }
+  });
+
+  it('休止分段中：休止相邻边界锁定，非休止 run 内词内边界仍可精确拖动', () => {
+    const a = {
+      ...mk(0, 480, 60, '你'), syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' }, groupId: 'g1',
+    };
+    const rest = { ...mk(480, 480, 60, ''), rest: true, groupId: 'gr' } as StudioNote;
+    const b = {
+      ...mk(960, 480, 62, '好'), syllable: { phonemes: ['zh/h', 'zh/ao'], language: 'zh' }, groupId: 'g2',
+    };
+    const [segment] = splitSegments(resolveTimeline(studioDoc(a, rest, b), FULL.from, FULL.to), 10);
+    const detailed = buildSegmentPayloadDetailed(segment!, undefined, { language: 'zh' });
+    const groups = groupViews(segment!, detailed.payload.syllables, detailed.payload.members);
+    const lane = phrasePhonemeLane(groups, segment!.notes, detailed.payload, detailed.plan, { language: 'zh' });
+    // 扁平块：[n, i, SP, h, ao]（休止自身为 1 个 SP 块，相邻边界 plan 已锁死）
+    for (const boundary of lane.boundaries) {
+      if (boundary.locked) {
+        expect(boundary.minPositionSec).toBe(boundary.positionSec);
+        expect(boundary.maxPositionSec).toBe(boundary.positionSec);
+      }
+    }
+    expect(lane.blocks.some((blk) => blk.rest)).toBe(true);
+    for (let i = 0; i < lane.blocks.length - 1; i += 1) {
+      expect(lane.boundaries[i]!.positionSec).toBeCloseTo(lane.blocks[i + 1]!.startSec, 12);
+    }
   });
 });
 

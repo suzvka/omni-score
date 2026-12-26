@@ -5,10 +5,12 @@
  * λ/ρ 的取值由段切分（timeline.splitSegments）按组算好并挂在 Segment 上；
  * 休止音符侧为 0（studio 无 onset 表，λ 取 paddingBase）。
  *
- * 边距只进契约 state：钢琴窗的音素行/歌词行由未垫的段构建，否则会整体偏移；
- * 波形与逐音素时长必须裁回段长——段按整轴绝对秒排程，超长会与下一段错位。
+ * 音素行（phrasePhonemeBlocks）与契约 state 共用同一 DS 词时间线：声母落在拍点前、韵母对齐主音符起点；
+ * 波形若保留头边距以容纳拍点前声母，宿主用 SegmentRenderResult.offsetSec = -headPadSeconds 标出起点偏移。
  */
 import { PADDING_BASE, REST_PHONEME, type TimelineNote } from './types';
+import type { PhonemeBoundaryView, SegmentPhonemePlanResult } from './phonemes';
+import { phonemeBlocks, type GroupView, type PhonemeBlock } from './segment';
 
 /**
  * 段首尾各补一个 SP 休止音符（各自独立成组）。
@@ -353,6 +355,184 @@ export function buildPhrasePhonemeLayout(
     phonemes,
     groups,
     phonemeDurations,
+  };
+}
+
+/**
+ * 默认音素条的未垫音素块：1:1 对应 payload.syllables 扁平音素（不含补出的首尾 SP token），
+ * 但位置直接取 buildPhrasePhonemeLayout 的 DS 词时间线（段体起点为 0 的相对秒）：
+ * - 每块 durSec 为所在 DS 词组预算归一化后的时长（与渲染 state.phonemeDurations 同源）；
+ * - 起点从 `-headPadSeconds + 头 SP 时长` 连续铺排到段体末，因此首音节声母位于首音符起点之前
+ *   （首块 startSec < 0），其韵母块起点精确为 0（音符拍点）；后续声母随前词结束于下一主音符起点前。
+ * 结构异常无法构建词布局时回退旧的逐音节 phonemeBlocks 平铺。
+ */
+export function phrasePhonemeBlocks(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  options: BuildPhrasePhonemeLayoutOptions = {},
+): PhonemeBlock[] {
+  const base = phonemeBlocks(groups, payload.effective ?? []);
+  let layout: PhrasePhonemeLayout;
+  try {
+    layout = buildPhrasePhonemeLayout(segmentNotes, payload, options);
+  } catch {
+    return base;
+  }
+  const headCount = layout.headPadSeconds > 0 ? 1 : 0;
+  const tailCount = layout.tailPadSeconds > 0 ? 1 : 0;
+  const durations = trimEdgePhonemes(layout.phonemeDurations, headCount, tailCount) ?? [];
+  if (durations.length !== base.length) return base;
+  let at = headCount > 0 ? -layout.headPadSeconds + layout.phonemeDurations[0]! : 0;
+  return base.map((block, index) => {
+    const durSec = durations[index]!;
+    const placed: PhonemeBlock = { ...block, startSec: at, durSec };
+    at += durSec;
+    return placed;
+  });
+}
+
+interface PhraseLanePlan {
+  blocks: PhonemeBlock[];
+  boundaries: PhonemeBoundaryView[];
+  /** 每条边界所在 DS 词的「effective 权重 → DS 秒」比例尺（不可拖边界为 0）。 */
+  scales: number[];
+}
+
+/**
+ * DS 词时间线的音素块 + 边界元数据同源构建。
+ *
+ * 与 plan.boundaries 的分工：DS 词预算由音符时值固定，跨词边界（韵母对齐拍点）不可移动；
+ * 词内相邻边界只改变左右两音素的权重分配，且保持两音素 effective 之和不变（词权重总和不变），
+ * 因此预览中的目标位置就是松手后的落点，其余所有块位置与时长严格不变。
+ */
+function buildPhraseLane(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  plan: SegmentPhonemePlanResult,
+  options: BuildPhrasePhonemeLayoutOptions,
+): PhraseLanePlan {
+  const blocks = phrasePhonemeBlocks(groups, segmentNotes, payload, options);
+  let layout: PhrasePhonemeLayout;
+  try {
+    layout = buildPhrasePhonemeLayout(segmentNotes, payload, options);
+  } catch {
+    return { blocks, boundaries: plan.boundaries, scales: new Array<number>(plan.boundaries.length).fill(0) };
+  }
+  const headCount = layout.headPadSeconds > 0 ? 1 : 0;
+  const tailCount = layout.tailPadSeconds > 0 ? 1 : 0;
+  if (
+    blocks.length !== plan.effective.length
+    || plan.boundaries.length !== Math.max(0, blocks.length - 1)
+    || layout.phonemeDurations.length - headCount - tailCount !== blocks.length
+  ) {
+    return { blocks, boundaries: plan.boundaries, scales: new Array<number>(plan.boundaries.length).fill(0) };
+  }
+
+  // 未垫块下标 ↔ 垫片后 phonemeDurations 下标相差 headCount；记录每块所属 DS 词组。
+  const groupOfBlock: Array<number | undefined> = new Array<number | undefined>(blocks.length).fill(undefined);
+  const firstBlockOfGroup: Array<number | undefined> = new Array<number | undefined>(layout.groups.length).fill(undefined);
+  let padCursor = 0;
+  layout.groups.forEach((group, gi) => {
+    for (let p = padCursor; p < padCursor + group.phonemes; p += 1) {
+      const ub = p - headCount;
+      if (ub >= 0 && ub < blocks.length) {
+        groupOfBlock[ub] = gi;
+        if (firstBlockOfGroup[gi] === undefined) firstBlockOfGroup[gi] = ub;
+      }
+    }
+    padCursor += group.phonemes;
+  });
+
+  const scaleOfGroup: number[] = layout.groups.map((_, gi) => {
+    const first = firstBlockOfGroup[gi];
+    if (first === undefined) return 0;
+    const weight = payload.effective?.[first] ?? 0;
+    if (!(weight > 0)) return 0;
+    // 含 ≥2 个未垫块的组内，首个未垫音素必非组内末项，其布局时长严格等于线性权重项。
+    const dur = layout.phonemeDurations[first + headCount]!;
+    return dur / weight;
+  });
+
+  const boundaries: PhonemeBoundaryView[] = [];
+  const scales: number[] = [];
+  for (let i = 0; i < Math.max(0, blocks.length - 1); i += 1) {
+    const b = plan.boundaries[i]!;
+    const posDS = blocks[i + 1]!.startSec;
+    const gi = groupOfBlock[i];
+    const k = gi !== undefined && gi === groupOfBlock[i + 1] ? scaleOfGroup[gi]! : 0;
+    const movable = !b.locked && b.ownerCarrierId !== null && b.key !== '' && b.refSeconds > 0 && k > 0 && Number.isFinite(k);
+    if (!movable) {
+      boundaries.push({
+        ...b,
+        locked: true,
+        positionSec: posDS,
+        basePositionSec: posDS,
+        minPositionSec: posDS,
+        maxPositionSec: posDS,
+      });
+      scales.push(0);
+      continue;
+    }
+    const minPositionSec = posDS + k * (b.minPositionSec - b.positionSec);
+    const maxPositionSec = Math.max(minPositionSec, posDS + k * (b.maxPositionSec - b.positionSec));
+    boundaries.push({
+      ...b,
+      positionSec: posDS,
+      basePositionSec: posDS + k * (b.basePositionSec - b.positionSec),
+      minPositionSec,
+      maxPositionSec,
+    });
+    scales.push(k);
+  }
+  return { blocks, boundaries, scales };
+}
+
+export interface PhrasePhonemeLane {
+  blocks: PhonemeBlock[];
+  boundaries: PhonemeBoundaryView[];
+}
+
+/** 钢琴窗默认音素条与其可拖边界（与 phrasePhonemeBlocks 同源，位置与 blocks 严格对齐）。 */
+export function phrasePhonemeLane(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  plan: SegmentPhonemePlanResult,
+  options: BuildPhrasePhonemeLayoutOptions = {},
+): PhrasePhonemeLane {
+  const { blocks, boundaries } = buildPhraseLane(groups, segmentNotes, payload, plan, options);
+  return { blocks, boundaries };
+}
+
+/**
+ * 把 DS 词时间线上的目标边界位置换算成用户层偏移比例（交给 setUserBoundaryOffsets）。
+ * 返回值与 phrasePhonemeLane 的 min/maxPositionSec 使用同一映射，保证松手落点 = 拖拽预览落点。
+ */
+export function planPhraseBoundaryOffset(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  plan: SegmentPhonemePlanResult,
+  blockIndex: number,
+  boundarySec: number,
+  options: BuildPhrasePhonemeLayoutOptions = {},
+): { carrierId: string; key: string; offsetRatio: number | null } | null {
+  const { boundaries, scales } = buildPhraseLane(groups, segmentNotes, payload, plan, options);
+  const view = boundaries[blockIndex];
+  const planBoundary = plan.boundaries[blockIndex];
+  const k = scales[blockIndex] ?? 0;
+  if (!view || !planBoundary || view.locked || !view.ownerCarrierId || !view.key || !(k > 0) || planBoundary.refSeconds <= 0) {
+    return null;
+  }
+  const desired = Math.min(Math.max(boundarySec, view.minPositionSec), view.maxPositionSec);
+  const newPlanX = planBoundary.positionSec + (desired - view.positionSec) / k;
+  const ratio = (newPlanX - planBoundary.basePositionSec) / planBoundary.refSeconds;
+  return {
+    carrierId: view.ownerCarrierId,
+    key: view.key,
+    offsetRatio: Math.abs(ratio) < 1e-12 ? null : ratio,
   };
 }
 

@@ -64,13 +64,14 @@ import { DEFAULT_NOTE_LYRIC, makeNote, playbackWindow, resolveTimeline, secToTic
 import {
   buildSegmentPayloadDetailed,
   groupViews,
-  phonemeBlocks,
   type GroupView,
   type PhonemeBlock,
   type PhonemeBoundaryView,
   type SegmentPayload,
   type SyllableResolver,
 } from '../core/segment';
+import { phrasePhonemeLane, planPhraseBoundaryOffset } from '../core/edge-padding';
+import type { SegmentPhonemePlanResult } from '../core/phonemes';
 import { defaultFingerprint } from '../core/fingerprint';
 import { RenderQueue, type QueueItem } from './render-queue';
 import { downloadBlob, encodeWav, getStudioPlayer, stamp, type PlayableClip } from './audio-engine';
@@ -117,6 +118,8 @@ export interface ViewState {
 export interface SegmentResult {
   samples: Float32Array;
   sampleRate: number;
+  /** samples[0] 相对 segment.startSec 的偏移秒（默认 0；保留头边距 SP 时为负）。 */
+  offsetSec?: number;
 }
 
 export interface SegmentView {
@@ -128,10 +131,17 @@ export interface SegmentView {
   audio: SegmentResult | null;
   /** UI 派生视图：组时轴表现（groupViews 从 segment + payload 推导）。 */
   groups: GroupView[];
-  /** UI 派生视图：逐音素时长条（phonemeBlocks 从 groups + effective 推导）。 */
+  /** UI 派生视图：逐音素时长条（phrasePhonemeBlocks：DS 词时间线，声母在拍点前、韵母对齐音符起点）。 */
   blocks: PhonemeBlock[];
-  /** UI 派生视图：逐边界元数据（三层规划器产出，拖拽预览/提交共用）。 */
+  /** UI 派生视图：逐边界元数据（位置与 blocks 对齐，拖拽预览/提交共用）。 */
   boundaries: PhonemeBoundaryView[];
+  /** 段三层计划原始结果（用户偏移换算基准；UI 展示请用 boundaries）。 */
+  plan: SegmentPhonemePlanResult;
+}
+
+/** 段音频在整轴上的排程起点（秒）：startSec 加宿主声明的波形偏移。 */
+export function segmentAudioAtSec(segment: Pick<Segment, 'startSec'>, offsetSec?: number): number {
+  return segment.startSec + (offsetSec !== undefined && Number.isFinite(offsetSec) ? offsetSec : 0);
 }
 
 /** 队列任务：键 = 段指纹，排序依据 = 段起点；view 快照随任务走（执行时不再回头查表）。 */
@@ -580,7 +590,10 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         : defaultFingerprint(payload, renderConfig);
       const audio = results.get(fingerprint) ?? null;
       const groups = groupViews(segment, payload.syllables, payload.members);
-      const blocks = phonemeBlocks(groups, payload.effective);
+      const { blocks, boundaries } = phrasePhonemeLane(groups, segment.notes, payload, detailed.plan, {
+        language,
+        trackLanguage: activeVocal?.language,
+      });
       return {
         segment,
         payload,
@@ -589,7 +602,8 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         audio,
         groups,
         blocks,
-        boundaries: detailed.plan.boundaries,
+        boundaries,
+        plan: detailed.plan,
       };
     });
   }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language, activeVocal?.curveLayers]);
@@ -671,7 +685,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       if (audio) {
         player.upsertSegment({
           index: v.segment.index,
-          atSec: v.segment.startSec,
+          atSec: segmentAudioAtSec(v.segment, audio.offsetSec),
           samples: audio.samples,
           sampleRate: audio.sampleRate,
         });
@@ -686,7 +700,10 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     }
     scheduledIndexesRef.current = currentIndexes;
     // 播放中段边界变化（编辑/重切）同步期望表，后续未排段才会按新位置调度
-    player.updateExpect(viewsWithStatus.filter((v) => targetKeys.has(v.segment.index)).map((v) => ({ index: v.segment.index, atSec: v.segment.startSec })));
+    player.updateExpect(viewsWithStatus.filter((v) => targetKeys.has(v.segment.index)).map((v) => ({
+      index: v.segment.index,
+      atSec: segmentAudioAtSec(v.segment, resultsRef.current.get(v.fingerprint)?.offsetSec),
+    })));
   }, [viewsWithStatus, totalSeconds, targetKeys, audioClips]);
 
   useEffect(() => {
@@ -754,16 +771,18 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
           note(`段 ${item.segment.index + 1} 结果已过期（渲染期间被编辑），已丢弃`);
           return;
         }
+        const offsetSec = outcome.offsetSec !== undefined && Number.isFinite(outcome.offsetSec) ? outcome.offsetSec : 0;
         const record: SegmentResult = {
           samples: outcome.samples,
           sampleRate: outcome.sampleRate,
+          ...(offsetSec !== 0 ? { offsetSec } : {}),
         };
         const next = new Map(resultsRef.current).set(task.key, record);
         resultsRef.current = next;
         setResults(next);
         getStudioPlayer().upsertSegment({
           index: item.segment.index,
-          atSec: item.segment.startSec,
+          atSec: segmentAudioAtSec(item.segment, offsetSec),
           samples: outcome.samples,
           sampleRate: outcome.sampleRate,
         });
@@ -931,7 +950,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     player.onAwait = (index) => setAwaitSeg(index);
     player.prime(); // 播放头立即走的前提：AudioContext 必须在本次点击手势内解锁
     schedule();
-    player.expect(target.map((v) => ({ index: v.segment.index, atSec: v.segment.startSec })));
+    player.expect(target.map((v) => ({ index: v.segment.index, atSec: segmentAudioAtSec(v.segment, v.audio?.offsetSec) })));
     player.playCloud(range.fromSec, range.toSec);
     setPlaying(true);
     setPaused(false);
@@ -1391,9 +1410,12 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const length = Math.max(1, Math.ceil(totalSeconds * sampleRate));
     const merged = new Float32Array(length);
     for (const item of ready) {
-      const at = Math.round(item.segment.startSec * sampleRate);
+      const at = Math.round(segmentAudioAtSec(item.segment, item.audio!.offsetSec) * sampleRate);
       const samples = item.audio!.samples;
-      merged.set(samples.subarray(0, Math.min(samples.length, Math.max(0, length - at))), at);
+      const skip = at < 0 ? Math.min(samples.length, -at) : 0;
+      const dest = Math.max(0, at);
+      const count = Math.min(samples.length - skip, Math.max(0, length - dest));
+      if (count > 0) merged.set(samples.subarray(skip, skip + count), dest);
     }
     // 音频片段按素材裁剪窗口线性插值重采样到目标采样率，带增益混入
     for (const clip of audioClips) {
@@ -1462,23 +1484,28 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     note(`导入 ${input.name || '未命名'}：${next.tracks.length} 条人声轨 / ${total} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`);
   }, [commit, seek, note, stopViewAnim]);
 
-  /** 拖拽音素共享边界：换算为所属左侧单元的用户层相对位移比例（三层规划器统一投影）。 */
+  /** 拖拽音素共享边界：按 DS 词时间线目标位置换算用户层偏移，松手落点与预览一致且不动其余块。 */
   const adjustPhonemeBoundary = useCallback((segmentIndex: number, blockIndex: number, boundarySec: number): void => {
     const item = viewsWithStatus.find((v) => v.segment.index === segmentIndex);
     if (!item) return;
     const boundary = item.boundaries[blockIndex];
-    if (!boundary || boundary.locked || !boundary.ownerCarrierId || !(boundary.refSeconds > 0)) return;
+    if (!boundary || boundary.locked) return;
     const desired = Math.min(Math.max(boundarySec, boundary.minPositionSec), boundary.maxPositionSec);
     if (Math.abs(desired - boundary.positionSec) < 1e-9) return;
-    const ratio = (desired - boundary.basePositionSec) / boundary.refSeconds;
+    const edit = planPhraseBoundaryOffset(
+      item.groups,
+      item.segment.notes,
+      item.payload,
+      item.plan,
+      blockIndex,
+      desired,
+      { language, trackLanguage: activeVocal?.language },
+    );
+    if (!edit) return;
     const trackId = activeVocalIdRef.current;
     let next = ensureItemSyllables(docRef.current, item);
     try {
-      next = setUserBoundaryOffsets(next, [{
-        carrierId: boundary.ownerCarrierId,
-        key: boundary.key,
-        offsetRatio: Math.abs(ratio) < 1e-12 ? null : ratio,
-      }], trackId);
+      next = setUserBoundaryOffsets(next, [edit], trackId);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return;
@@ -1487,7 +1514,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const left = item.blocks[blockIndex];
     const right = item.blocks[blockIndex + 1];
     note(`段 ${item.segment.index + 1} 音素「${left?.token ?? ''}/${right?.token ?? ''}」边界 ${desired.toFixed(3)}s`);
-  }, [viewsWithStatus, ensureItemSyllables, commit, note]);
+  }, [viewsWithStatus, language, activeVocal?.language, ensureItemSyllables, commit, note]);
 
   /** 手动触发音素时长预测（音符右键菜单）：整段原子校验后写编辑层，保留用户层相对编辑。 */
   const predictPhonemes = useCallback(async (noteIds: readonly string[]): Promise<void> => {

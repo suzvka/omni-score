@@ -81,6 +81,8 @@ export interface SegmentRenderInput {
 export interface SegmentRenderResult {
   samples: Float32Array;
   sampleRate: number;
+  /** samples[0] 相对 segment.startSec 的偏移秒（默认 0；若波形保留了头边距 SP 以播放拍点前声母，传 -headPadSeconds）。 */
+  offsetSec?: number;
   /** 可选日志行（编辑器写入调试日志）。 */
   log?: string;
 }
