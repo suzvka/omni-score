@@ -6,10 +6,10 @@
  * 显式 syllable.phonemes 优先，不调用宿主 resolver；无显式音节才回退词典解析。
  * 宿主渲染适配器在此之上生成自己的请求契约（如 RenderState 等）。
  *
- * SegmentPayload 只含渲染契约字段（syllables/members/unknown/effective/pads/curves），
- * 不含 UI 派生视图或可推导标量；边界元数据由 buildSegmentPayloadDetailed 单独返回。
+ * SegmentPayload 只含渲染契约字段（syllables/members/unknown/effective/baseEffective/userOffsets/pads/curves），
+ * 不含 UI 派生视图或可推导标量；UI 边界元数据由 buildSegmentPayloadDetailed 的 plan 返回。
  */
-import { planPhonemeDurations, type PhonemeBoundaryView, type SegmentPhonemePlanResult } from './phonemes';
+import { phonemeUnitSignature, planPhonemeDurations, validUserOffsets, type PhonemeBoundaryView, type SegmentPhonemePlanResult } from './phonemes';
 import {
   emptyCurveSlice,
   REST_PHONEME,
@@ -43,6 +43,10 @@ export interface SegmentPayload {
   unknown: string[];
   /** 段内逐音素有效时长（三层规划结果，不含边距垫片，Σ 即段总秒）。 */
   effective: number[];
+  /** 不含用户层的下层扁平基准时长（DS 词布局基线权重；缺省回退 effective）。 */
+  baseEffective?: number[];
+  /** 与 syllables 同序的已校验稀疏用户边界键值（含 'next'/'head'，供扁平 DS 时间线直接叠加）。 */
+  userOffsets?: Array<Record<string, number>>;
   /** 首/尾边距（秒，0 = 段首/段尾本身是休止）。 */
   headPadSeconds: number;
   tailPadSeconds: number;
@@ -249,6 +253,12 @@ export function buildSegmentPayloadDetailed(
       members,
       unknown,
       effective: plan.effective,
+      baseEffective: plan.baseEffective,
+      userOffsets: units.map((unit) => (
+        unit.rest || !unit.spec
+          ? {}
+          : validUserOffsets(unit.spec.user, unit.tokens.length, phonemeUnitSignature(unit.tokens, unit.spec.language))
+      )),
       headPadSeconds: headPad,
       tailPadSeconds: tailPad,
       curves: segment.curves ?? emptyCurveSlice(),

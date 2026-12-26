@@ -350,22 +350,20 @@ describe('DS 词时间线音素边界拖拽（松手落点 = 预览落点）', (
     return setUserBoundaryOffsets(doc, [edit!], trackId);
   }
 
-  it('词内边界可拖、拍点上的跨词韵母边界锁定；松手落点精确且只改相邻两音素', () => {
+  it('全部非休止相邻边界均可拖（含声母｜韵母与跨词拍点边界）；松手落点精确且只改相邻两音素', () => {
     const { doc } = phraseFixture();
     const lane = readLane(doc);
     // 音素序列：x, ian, s, t, ao, h, ao（7 个未垫块、6 条边界）
     expect(lane.blocks.map((b) => b.token)).toEqual(['zh/x', 'zh/ian', 'zh/s', 'zh/t', 'zh/ao', 'zh/h', 'zh/ao']);
-    // 词0=[SP,x] → 词1=[ian,s,t] → 词2=[ao,h] → 词3=[ao]（尾SP独立成词）。
-    // 词内可拖边界为 1（ian|s）、2（s|t）、4（ao|h）；跨词拍点边界 0、3、5 锁定。
-    expect(lane.boundaries.map((b) => b.locked)).toEqual([true, false, false, true, false, true]);
+    expect(lane.boundaries.map((b) => b.locked)).toEqual([false, false, false, false, false, false]);
 
     const originalStarts = lane.blocks.map((b) => b.startSec);
-    // 韵母起点精确对齐主音符拍点（段内相对秒）
+    // 默认（无用户偏移）下仍保持 DS 词基线：韵母起点精确对齐主音符拍点（段内相对秒）
     expect(lane.blocks[1]!.startSec).toBeCloseTo(0, 9);
     expect(lane.blocks[4]!.startSec).toBeCloseTo(lane.segment.notes[1]!.startSec, 9);
     expect(lane.blocks[6]!.startSec).toBeCloseTo(lane.segment.notes[2]!.startSec, 9);
 
-    for (const index of [1, 2, 4]) {
+    for (const index of [0, 1, 2, 3, 4, 5]) {
       const { minPositionSec, maxPositionSec, positionSec } = lane.boundaries[index]!;
       expect(maxPositionSec - minPositionSec).toBeGreaterThan(0.01);
       expect(minPositionSec).toBeLessThanOrEqual(positionSec);
@@ -445,19 +443,17 @@ describe('DS 词时间线音素边界拖拽（松手落点 = 预览落点）', (
     }
   });
 
-  it('休止分段中：休止相邻边界锁定，非休止 run 内词内边界仍可精确拖动', () => {
+  it('空隙休止进入音素条时边界位置与 blocks 严格对齐', () => {
     const a = {
       ...mk(0, 480, 60, '你'), syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' }, groupId: 'g1',
     };
-    const rest = { ...mk(480, 480, 60, ''), rest: true, groupId: 'gr' } as StudioNote;
     const b = {
       ...mk(960, 480, 62, '好'), syllable: { phonemes: ['zh/h', 'zh/ao'], language: 'zh' }, groupId: 'g2',
     };
-    const [segment] = splitSegments(resolveTimeline(studioDoc(a, rest, b), FULL.from, FULL.to), 10);
+    const [segment] = splitSegments(resolveTimeline(studioDoc(a, b), FULL.from, FULL.to), 10);
     const detailed = buildSegmentPayloadDetailed(segment!, undefined, { language: 'zh' });
     const groups = groupViews(segment!, detailed.payload.syllables, detailed.payload.members);
     const lane = phrasePhonemeLane(groups, segment!.notes, detailed.payload, detailed.plan, { language: 'zh' });
-    // 扁平块：[n, i, SP, h, ao]（休止自身为 1 个 SP 块，相邻边界 plan 已锁死）
     for (const boundary of lane.boundaries) {
       if (boundary.locked) {
         expect(boundary.minPositionSec).toBe(boundary.positionSec);
@@ -467,6 +463,56 @@ describe('DS 词时间线音素边界拖拽（松手落点 = 预览落点）', (
     expect(lane.blocks.some((blk) => blk.rest)).toBe(true);
     for (let i = 0; i < lane.blocks.length - 1; i += 1) {
       expect(lane.boundaries[i]!.positionSec).toBeCloseTo(lane.blocks[i + 1]!.startSec, 12);
+    }
+  });
+
+  it('休止两侧边界（含跨休止 head/next 键）自由拖动：落点精确、不动其余块且可持久化', () => {
+    const a = {
+      ...mk(0, 480, 60, '你'), syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' }, groupId: 'g1',
+    };
+    // 480..960 留空，resolveTimeline 自动补 SP 休止块
+    const b = {
+      ...mk(960, 480, 62, '好'), syllable: { phonemes: ['zh/h', 'zh/ao'], language: 'zh' }, groupId: 'g2',
+    };
+    const readRestLane = (doc: StudioDoc) => {
+      const [segment] = splitSegments(resolveTimeline(doc, FULL.from, FULL.to), 10);
+      const detailed = buildSegmentPayloadDetailed(segment!, undefined, { language: 'zh' });
+      const groups = groupViews(segment!, detailed.payload.syllables, detailed.payload.members);
+      const lane = phrasePhonemeLane(groups, segment!.notes, detailed.payload, detailed.plan, { language: 'zh' });
+      return { segment: segment!, payload: detailed.payload, plan: detailed.plan, groups, ...lane };
+    };
+    let doc = studioDoc(a, b);
+    const lane0 = readRestLane(doc);
+    // 未垫块：[n, i, SP, h, ao] → 4 条边界：n|i、i|SP（next 键）、SP|h（head 键）、h|ao。
+    expect(lane0.blocks.map((blk) => blk.token)).toEqual(['zh/n', 'zh/i', 'SP', 'zh/h', 'zh/ao']);
+    expect(lane0.boundaries.map((b) => b.locked)).toEqual([false, false, false, false]);
+    expect(lane0.boundaries.map((b) => b.key)).toEqual(['0', 'next', 'head', '0']);
+
+    for (const index of [0, 1, 2, 3]) {
+      const baseLane = readRestLane(doc);
+      const before = baseLane.blocks.map((blk) => ({ start: blk.startSec, dur: blk.durSec }));
+      for (const frac of [0, 0.35, 0.75, 1]) {
+        const cur = readRestLane(doc);
+        const bound = cur.boundaries[index]!;
+        const desired = bound.minPositionSec + (bound.maxPositionSec - bound.minPositionSec) * frac;
+        const edit = planPhraseBoundaryOffset(cur.groups, cur.segment.notes, cur.payload, cur.plan, index, desired, { language: 'zh' });
+        expect(edit).not.toBeNull();
+        doc = setUserBoundaryOffsets(doc, [edit!], 'v1');
+        const next = readRestLane(doc);
+        expect(next.blocks[index]!.startSec + next.blocks[index]!.durSec).toBeCloseTo(desired, 8);
+        expect(next.blocks[index + 1]!.startSec).toBeCloseTo(desired, 8);
+        for (let j = 0; j < next.blocks.length; j += 1) {
+          if (j === index || j === index + 1) continue;
+          expect(next.blocks[j]!.startSec).toBeCloseTo(cur.blocks[j]!.startSec, 8);
+          expect(next.blocks[j]!.durSec).toBeCloseTo(cur.blocks[j]!.durSec, 8);
+        }
+        // 渲染端 phonemeDurations 总和守恒，与音符总预算一致
+        const layout = buildPhrasePhonemeLayout(next.segment.notes, next.payload, { language: 'zh' });
+        expect(layout.phonemeDurations.reduce((s, v) => s + v, 0))
+          .toBeCloseTo(layout.notes.reduce((s, n) => s + n.duration, 0), 9);
+        expect(layout.phonemeDurations.every((v) => v >= 0)).toBe(true);
+      }
+      expect(before.length).toBe(5);
     }
   });
 });
@@ -593,6 +639,7 @@ describe('segment payload layer', () => {
     const notes = [mk(0, 480, 60, '你')];
     const { payload } = payloadOf(studioDoc(...notes));
     expect(Object.keys(payload).sort()).toEqual([
+      'baseEffective',
       'curves',
       'effective',
       'headPadSeconds',
@@ -600,6 +647,7 @@ describe('segment payload layer', () => {
       'syllables',
       'tailPadSeconds',
       'unknown',
+      'userOffsets',
     ]);
   });
 

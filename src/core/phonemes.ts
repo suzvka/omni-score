@@ -21,6 +21,8 @@ import type {
 export const MIN_PHONEME_SEC = 0.01;
 /** 跨音节共享边界（左侧单元末尾音素 / 下一相邻非休止单元首音素）的用户层键。 */
 export const NEXT_BOUNDARY_KEY = 'next';
+/** 单元首音素之前的入口边界键（供 DS 扁平时间线承接休止后的边界）。 */
+export const HEAD_BOUNDARY_KEY = 'head';
 
 /** 音节内部边界键：左侧音素下标（0..n-2）。 */
 export function boundaryKey(index: number): string {
@@ -67,7 +69,7 @@ export function validAutomationLayer(
 
 /** 用户边界键是否为当前音素数下的合法键。 */
 export function isValidBoundaryKey(key: string, phonemeCount: number): boolean {
-  if (key === NEXT_BOUNDARY_KEY) return phonemeCount >= 1;
+  if (key === NEXT_BOUNDARY_KEY || key === HEAD_BOUNDARY_KEY) return phonemeCount >= 1;
   if (!/^(0|[1-9]\d*)$/.test(key)) return false;
   const index = Number(key);
   return Number.isInteger(index) && index >= 0 && index < phonemeCount - 1;
@@ -130,6 +132,8 @@ export interface SegmentPhonemePlanResult {
   units: number[][];
   /** 段内扁平有效音素时长（Σ = 段内单元秒和）。 */
   effective: number[];
+  /** 不含用户层偏移的下层扁平基准时长（供 DS 词布局先铺基线再叠加用户层）。 */
+  baseEffective: number[];
   /** 扁平音素间全部边界（长度 max(0, totalPhonemes - 1)）；休止/无载体相邻边界 locked。 */
   boundaries: PhonemeBoundaryView[];
 }
@@ -362,5 +366,5 @@ export function planPhonemeDurations(units: readonly PhonemePlanInputUnit[]): Se
     });
   }
 
-  return { units: unitDurations, effective: flat, boundaries };
+  return { units: unitDurations, effective: flat, baseEffective: prepared.flatMap((unit) => unit.lower), boundaries };
 }
