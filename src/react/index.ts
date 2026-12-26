@@ -11,6 +11,7 @@ export { default as TrackBar } from './TrackBar';
 export { default as CurveLane } from './CurveLane';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
 export { useScoreEditor } from './use-score-editor';
+export { NOTE_RESIZE_ZONE_PX, canStartNoteResize } from './types';
 export { RenderQueue, orderByPlayback, planConcurrency } from './render-queue';
 export { StudioPlayer, getStudioPlayer, encodeWav, downloadBlob, stamp } from './audio-engine';
 export {

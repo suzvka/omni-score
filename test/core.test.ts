@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   PADDING_BASE,
   REST_PHONEME,
+  buildPhrasePhonemeLayout,
   buildSegmentPayload,
   cropEdgeSamples,
   defaultFingerprint,
@@ -36,6 +37,7 @@ import {
   type StudioNote,
   type SyllableResolver,
 } from '../src/index';
+import { canStartNoteResize } from '../src/react/types';
 
 let seq = 0;
 
@@ -210,6 +212,95 @@ describe('edge padding helpers', () => {
     expect(trimEdgePhonemes([0.1, 0.4], 1, 0)).toEqual([0.4]);
     expect(trimEdgePhonemes([0.2], 1, 1)).toEqual([0.2]);
     expect(trimEdgePhonemes(null, 1, 1)).toBeNull();
+  });
+
+  it('乐句默认补首尾 SP：DS 词收首声母、韵母精确落在拍点、逐词预算守恒', () => {
+    const a = mk(0, 480, 60, '你');
+    const b = mk(480, 480, 62, '好');
+    const [segment] = splitSegments(resolveTimeline(studioDoc(a, b), FULL.from, FULL.to), 1);
+    const resolver: SyllableResolver = (lyric) => (
+      lyric === '你'
+        ? { pinyin: 'ni', tokens: ['zh/n', 'zh/i'], unknown: false }
+        : { pinyin: 'hao', tokens: ['zh/h', 'zh/ao'], unknown: false }
+    );
+    const payload = buildSegmentPayload(segment, resolver);
+    const layout = buildPhrasePhonemeLayout(segment.notes, payload);
+
+    expect(layout.headPadSeconds).toBeCloseTo(PADDING_BASE, 9);
+    expect(layout.tailPadSeconds).toBeCloseTo(PADDING_BASE, 9);
+    expect(layout.notes.map((n) => [n.rest, n.duration])).toEqual([
+      [true, 0.1], [false, 0.5], [false, 0.5], [true, 0.1],
+    ]);
+    expect(layout.phonemes.map((p) => p.token)).toEqual(['SP', 'zh/n', 'zh/i', 'zh/h', 'zh/ao', 'SP']);
+    // 头 SP 词收首声母 n；i 与下一声母 h 同词；ao 与尾 SP 各自成词
+    expect(layout.groups).toEqual([
+      { phonemes: 2, notes: 1 },
+      { phonemes: 2, notes: 1 },
+      { phonemes: 1, notes: 1 },
+      { phonemes: 1, notes: 1 },
+    ]);
+
+    // 每组音素时长之和 = 该组覆盖音符总预算（累计起点对齐下一主音符起点）
+    let noteCursor = 0;
+    let phCursor = 0;
+    let elapsed = 0;
+    for (const group of layout.groups) {
+      const budget = layout.notes.slice(noteCursor, noteCursor + group.notes).reduce((sum, n) => sum + n.duration, 0);
+      let groupSum = 0;
+      for (let k = 0; k < group.phonemes; k += 1) groupSum += layout.phonemeDurations[phCursor + k]!;
+      expect(groupSum).toBeCloseTo(budget, 9);
+      elapsed += groupSum;
+      noteCursor += group.notes;
+      phCursor += group.phonemes;
+    }
+    // 韵母 zh/i（音素下标 2）在头组之后开始 → 恰为 wire 0.1s = 首音符拍点（边距起点之后）
+    const startOf = (token: string): number => {
+      const idx = layout.phonemes.findIndex((p) => p.token === token);
+      return layout.phonemeDurations.slice(0, idx).reduce((sum, value) => sum + value, 0);
+    };
+    expect(startOf('zh/i')).toBeCloseTo(0.1, 9);
+    // 韵母 zh/ao 落在第二音符起点（头边距 0.1 + 首音符 0.5 = 0.6）
+    expect(startOf('zh/ao')).toBeCloseTo(0.6, 9);
+    expect(phCursor).toBe(layout.phonemes.length);
+    // 时长预测回传时裁掉首尾各 1 个边距 SP 音素，剩余即未垫音素序列
+    expect(trimEdgePhonemes(layout.phonemeDurations, 1, 1)).toHaveLength(4);
+  });
+
+  it('段首/段尾已是休止时不叠补边距，拖音组音符预算覆盖完整', () => {
+    const r0 = mk(0, 240, 60, '');
+    const a = mk(240, 240, 60, '你');
+    const aTail = mk(480, 240, 62, '', a.groupId);
+    const endRest = mk(720, 240, 62, '');
+    const [segment] = splitSegments(resolveTimeline(studioDoc(r0, a, aTail, endRest), FULL.from, FULL.to), 1);
+    const resolver: SyllableResolver = () => ({ pinyin: 'ni', tokens: ['zh/n', 'zh/i'], unknown: false });
+    const payload = buildSegmentPayload(segment, resolver);
+    const layout = buildPhrasePhonemeLayout(segment.notes, payload);
+    expect(layout.headPadSeconds).toBe(0);
+    expect(layout.tailPadSeconds).toBe(0);
+    expect(layout.phonemes.map((p) => p.token)).toEqual(['SP', 'zh/n', 'zh/i', 'SP']);
+    expect(layout.groups).toEqual([
+      { phonemes: 2, notes: 1 }, // 原有首休止 SP 同样收首声母 n，n 在首唱音符拍点前结束
+      { phonemes: 1, notes: 2 }, // [i] 词覆盖拖音两音符，时长预算为两音符之和
+      { phonemes: 1, notes: 1 },
+    ]);
+    expect(layout.notes[1]!.duration + layout.notes[2]!.duration).toBeCloseTo(0.5, 9);
+    expect(layout.phonemeDurations.reduce((sum, v) => sum + v, 0)).toBeCloseTo(1.0, 9);
+  });
+});
+
+describe('note resize hit policy', () => {
+  it('按下与光标共用同一判定：未选中收拢单选、多选/追加按实际结果判定、与工具无关', () => {
+    const rightEdge = 200;
+    const inside = rightEdge - 3;
+    expect(canStartNoteResize({ pointX: inside, rightEdge, selectionSize: 0, noteSelected: false, additive: false })).toBe(true);
+    // 多选中按下未选中的音符 → 非追加会收拢成单选并可改时值
+    expect(canStartNoteResize({ pointX: inside, rightEdge, selectionSize: 3, noteSelected: false, additive: false })).toBe(true);
+    // 多选中按下已选音符 → 移动整组，不是改时值
+    expect(canStartNoteResize({ pointX: inside, rightEdge, selectionSize: 3, noteSelected: true, additive: false })).toBe(false);
+    // Shift/Ctrl 切换后只剩该音符选中 → resize
+    expect(canStartNoteResize({ pointX: inside, rightEdge, selectionSize: 2, noteSelected: true, additive: true })).toBe(false);
+    expect(canStartNoteResize({ pointX: inside, rightEdge, selectionSize: 1, noteSelected: true, additive: true })).toBe(true);
+    expect(canStartNoteResize({ pointX: rightEdge - 9, rightEdge, selectionSize: 1, noteSelected: true, additive: false })).toBe(false);
   });
 });
 

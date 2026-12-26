@@ -148,8 +148,7 @@ export default function ScoreEditor(props: ScoreEditorProps) {
     const target = e.target as HTMLElement;
     if (rollRef.current?.contains(target)) return;
     if (target.closest('[data-keep-selection]')) return;
-    studio.setSelection(new Set());
-    studio.setEditing(null);
+    studio.resetFocus();
   };
 
   const errors = [

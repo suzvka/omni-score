@@ -1158,6 +1158,12 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     setSelection((prev) => (additive ? new Set([...prev, ...hits]) : new Set(hits)));
   }, []);
 
+  /** 重置音符焦点：清空选区并关闭歌词编辑面板。 */
+  const resetFocus = useCallback((): void => {
+    setSelection((prev) => (prev.size ? new Set<string>() : prev));
+    setEditing((prev) => (prev === null ? prev : null));
+  }, []);
+
   const toggleNote = useCallback((id: string, additive: boolean): void => {
     setSelection((prev) => {
       if (!additive) return new Set([id]);
@@ -1684,6 +1690,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     setSelection,
     editing,
     setEditing,
+    resetFocus,
     timeline,
     dropped,
     segments,

@@ -178,3 +178,29 @@ export interface ScoreEditorProps extends UseScoreEditorOptions {
 }
 
 export type { PhonemeAutomationLayer, PhonemeUserLayer, SyllableSpec };
+
+/** 音符右缘可改时值的水平命中宽度（px，从右边界向内计算）。 */
+export const NOTE_RESIZE_ZONE_PX = 8;
+
+/**
+ * 音符右缘是否可发起改时值拖拽（hover 光标与 pointer/mouse 按下共用同一判定）。
+ * 规则与按下后的选区变化一致：非追加按下会把未选音符收拢为单选；
+ * 追加按下切换该音符选中态，只有最终仅剩该音符被选中时才进入 resize。
+ */
+export function canStartNoteResize(input: {
+  pointX: number;
+  rightEdge: number;
+  resizeZonePx?: number;
+  selectionSize: number;
+  noteSelected: boolean;
+  additive: boolean;
+}): boolean {
+  const zone = input.resizeZonePx ?? NOTE_RESIZE_ZONE_PX;
+  if (input.pointX < input.rightEdge - zone) return false;
+  const size = Math.max(0, input.selectionSize);
+  if (input.additive) {
+    if (input.noteSelected && size > 1) return false;
+    return (input.noteSelected ? size : size + 1) === 1;
+  }
+  return (input.noteSelected ? size : 1) === 1;
+}

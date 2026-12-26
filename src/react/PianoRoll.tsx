@@ -16,7 +16,7 @@ import Konva from 'konva';
 import { Circle, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import { HotkeysProvider, defineHotkey, useHotkey, useHotkeys } from '@tanstack/react-hotkeys';
 import type { Studio } from './use-score-editor';
-import type { CanvasGestureHandler, GesturePoint, PianoOverlayContext, PianoOverlaySpec } from './types';
+import { NOTE_RESIZE_ZONE_PX, canStartNoteResize, type CanvasGestureHandler, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec } from './types';
 import type { PhonemeBlock } from '../core/segment';
 import { secToTick, tickToSec } from '../core/timeline';
 import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
@@ -37,7 +37,7 @@ const GRID_TOP = RULER_H + SEG_H;
 const LANE_H = 30;
 const HANDLE_ZONE = 5;
 const MAX_MIDI = 127;
-const RESIZE_ZONE = 8;
+const RESIZE_ZONE = NOTE_RESIZE_ZONE_PX;
 const STATUS_FILL: Record<string, string> = {
   idle: '#2c333d',
   queued: '#3c6ea5',
@@ -433,21 +433,37 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     dragRef.current = { kind: 'pan', baseScrollX: view.scrollX, baseScrollY: view.scrollY, startX: point.x, startY: point.y };
   };
 
-  /** 绘制模式 hover 光标：音符右缘判定区 = 双向箭头（与 noteDownAction 的 resize 判定同一套几何与选区条件），其余保持十字。 */
+  /** hover 光标：任何工具下只要本次按下会进入右缘改时值，就显示左右箭头。 */
   const updateNoteCursor = (e: KonvaEventObject<MouseEvent>, note: { id: string; start: number; length: number }): void => {
-    if (view.tool !== 'draw' || dragRef.current) return;
+    if (dragRef.current || gestureActive) return;
     const stage = e.target.getStage();
     const point = pointOf(e);
     if (!stage || !point) return;
     const rightEdge = LEFT + (note.start + note.length) * px - view.scrollX;
-    const multiSelected = studio.selection.size > 1 && studio.selection.has(note.id);
-    stage.container().style.cursor = !multiSelected && point.x >= rightEdge - RESIZE_ZONE ? 'ew-resize' : baseCursor;
+    const resize = canStartNoteResize({
+      pointX: point.x,
+      rightEdge,
+      resizeZonePx: RESIZE_ZONE,
+      selectionSize: studio.selection.size,
+      noteSelected: studio.selection.has(note.id),
+      additive: e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey,
+    });
+    stage.container().style.cursor = resize ? 'ew-resize' : baseCursor;
   };
 
   /** 左键/单指按下音符的公共路径：选中 → 右缘 resize 或整体 move 拖拽。 */
   const noteDownAction = (id: string, point: { x: number; y: number }, additive: boolean): void => {
     const note = notes.find((item) => item.id === id);
     if (!note) return;
+    const rightEdge = LEFT + (note.start + note.length) * px - view.scrollX;
+    const resize = canStartNoteResize({
+      pointX: point.x,
+      rightEdge,
+      resizeZonePx: RESIZE_ZONE,
+      selectionSize: studio.selection.size,
+      noteSelected: studio.selection.has(id),
+      additive,
+    });
     let selected = studio.selection;
     if (additive) {
       const next = new Set(selected);
@@ -462,8 +478,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       // 焦点转移到新音符：旧音符的歌词编辑面板随之关闭
       if (studio.editing && studio.editing.id !== id) studio.setEditing(null);
     }
-    const rightEdge = LEFT + (note.start + note.length) * px - view.scrollX;
-    if (point.x >= rightEdge - RESIZE_ZONE && selected.size === 1) {
+    if (resize && selected.size === 1) {
       const endTick = Math.max(note.start + 1, studio.snapFor(tickAt(point.x)));
       const live: Drag = { kind: 'resize', id, endTick };
       dragRef.current = live;
@@ -560,24 +575,17 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
   const stageDownAt = (point: { x: number; y: number }, additive: boolean, ctrlDrag = false): void => {
     if (point.y >= size.h - LANE_H) {
       // 音素 lane 空白点击：同样视为"非音符区域"，取消选中
-      if (studio.selection.size || studio.editing) {
-        studio.setSelection(new Set());
-        studio.setEditing(null);
-      }
+      studio.resetFocus();
       return;
     }
     if (point.y < GRID_TOP) {
       if (point.y <= RULER_H) {
         // 标尺区点击 = seek（秒从时间轴 0 起，与段排程基准一致），按住拖动 scrub
         studio.seek(tickToSec(Math.max(0, tickAt(point.x)), doc.tempo, ppq));
-        if (studio.selection.size || studio.editing) {
-          studio.setSelection(new Set());
-          studio.setEditing(null);
-        }
+        studio.resetFocus();
         dragRef.current = { kind: 'scrub' };
       } else {
-        studio.setSelection(new Set());
-        studio.setEditing(null);
+        studio.resetFocus();
       }
       return;
     }
@@ -595,7 +603,8 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       return;
     }
     if (view.tool === 'tap' && !ctrlDrag) {
-      // 点击工具：空白处拖拽 = 平移画布（库乐队心智）；按住 Ctrl/Cmd 拖动 = 框选
+      // 点击工具：空白处点击重置音符焦点，拖拽仍平移画布；按住 Ctrl/Cmd 拖动 = 追加框选
+      if (!additive) studio.resetFocus();
       startPan(point);
       return;
     }
@@ -603,8 +612,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     dragRef.current = live;
     setDrag(live);
     if (!additive) {
-      studio.setSelection(new Set());
-      studio.setEditing(null);
+      studio.resetFocus();
     }
   };
 

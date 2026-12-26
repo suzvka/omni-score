@@ -77,6 +77,8 @@ interface PhonemeUserLayer {
 - 参数曲线 `VocalCurves` 的网格点数由各曲线 `values.length` 推导（`curveGridLength`），持久化结构中不再单独存 `length`。
 - `resolveTimeline` 会剔除重叠音符、补空隙休止，再经 `splitSegments` 切成无绝对位置的渲染段。
 - `buildSegmentPayload` 产出纯契约载荷（`syllables` / `members` / `unknown` / `effective` / `headPadSeconds` / `tailPadSeconds` / `curves`），不含任何合成协议字段；UI 派生视图 `groups` / `blocks` 由 `groupViews` / `phonemeBlocks` 单独计算（React 层挂在 `SegmentView` 上），不参与默认指纹。
+- 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：宿主组装逐音素 state 时调用 `buildPhrasePhonemeLayout(segment.notes, payload)`，内部按 DS 词（韵母开词、声母随前词）分组，使头 SP 词收首声母、韵母精确落在主音符拍点，且逐词音素时长之和等于该词音符预算；渲染后宿主用 `cropEdgeSamples` 裁回段长，时长预测结果用 `trimEdgePhonemes` 去掉每侧一个边距 SP。
+- 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
 
 ### 结构化音节与三层音素时长
 
