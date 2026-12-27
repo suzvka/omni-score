@@ -82,6 +82,7 @@ import {
   subscribeAudioAssets,
 } from './audio-assets';
 import { importToDoc, importTracksToDoc, writeDocMidi, type MidiImport } from '../core/midi';
+import { assertImportableDoc } from '../core/format';
 import {
   DEFAULT_REST_SPLIT,
   defaultCurveStep,
@@ -1438,51 +1439,55 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     note(`导出 .wav ${(length / sampleRate).toFixed(1)}s / ${ready.length} 段${audioClips.length ? ` / ${audioClips.length} 音频片段` : ''}`);
   }, [viewsWithStatus, audioClips, totalSeconds, note]);
 
+  /** 用第三方适配器或外部导入产出的 StudioDoc 整体替换当前工程，并重置选区/活动轨/滚动/播放头。 */
+  const replaceDoc = useCallback((next: StudioDoc, options?: { warnings?: readonly string[]; message?: string; emptyError?: string }): boolean => {
+    try {
+      assertImportableDoc(next);
+    } catch (e) {
+      const fallback = e instanceof Error ? e.message : String(e);
+      setError(options?.emptyError || fallback);
+      return false;
+    }
+    const vocals = next.tracks.filter((track): track is VocalTrack => track.kind === 'vocal');
+    const total = vocals.reduce((sum, track) => sum + track.notes.length, 0);
+    const first = vocals[0] ?? next.tracks[0];
+    commit(next);
+    if (first) {
+      activeTrackIdRef.current = first.id;
+      setActiveTrackId(first.id);
+    }
+    setSelection(new Set<string>());
+    stopViewAnim();
+    setViewBase((prev) => ({ ...prev, scrollX: 0 }));
+    seek(0);
+    setError('');
+    for (const warning of options?.warnings ?? []) note(warning);
+    note(options?.message ?? `导入 ${next.name || '未命名'}：${total} 音符 / ${next.tempo}BPM / ${next.ticksPerBeat} PPQ`);
+    return true;
+  }, [commit, seek, note, stopViewAnim]);
+
   /** 把已解析的 .mid 候选轨落成可编辑工程（选轨由页面做，解析不丢告警）。 */
   const applyMidi = useCallback((input: MidiImport, trackIndex?: number): void => {
     const next = importToDoc(input, input.name || 'imported', trackIndex);
     const first = next.tracks[0];
     const count = first?.kind === 'vocal' ? first.notes.length : 0;
-    if (!count) {
-      setError(input.warnings.join('；') || '该轨没有可导入的音符');
-      return;
-    }
-    commit(next);
-    if (first) {
-      activeTrackIdRef.current = first.id;
-      setActiveTrackId(first.id);
-    }
-    setSelection(new Set<string>());
-    stopViewAnim();
-    setViewBase((prev) => ({ ...prev, scrollX: 0 }));
-    seek(0);
-    setError('');
-    for (const warning of input.warnings) note(warning);
-    note(`导入 ${input.name || '未命名'}：${count} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`);
-  }, [commit, seek, note, stopViewAnim]);
+    replaceDoc(next, {
+      warnings: input.warnings,
+      emptyError: input.warnings.join('；') || '该轨没有可导入的音符',
+      message: `导入 ${input.name || '未命名'}：${count} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`,
+    });
+  }, [replaceDoc]);
 
   /** 把 .mid 的多条音符轨一次性落成多条人声轨（缺省全部）；同样替换当前工程。 */
   const applyMidiTracks = useCallback((input: MidiImport, trackIndexes?: readonly number[]): void => {
     const next = importTracksToDoc(input, input.name || 'imported', trackIndexes);
     const total = next.tracks.reduce((sum, track) => sum + (track.kind === 'vocal' ? track.notes.length : 0), 0);
-    if (!total) {
-      setError(input.warnings.join('；') || '这些轨没有可导入的音符');
-      return;
-    }
-    commit(next);
-    const first = next.tracks[0];
-    if (first) {
-      activeTrackIdRef.current = first.id;
-      setActiveTrackId(first.id);
-    }
-    setSelection(new Set<string>());
-    stopViewAnim();
-    setViewBase((prev) => ({ ...prev, scrollX: 0 }));
-    seek(0);
-    setError('');
-    for (const warning of input.warnings) note(warning);
-    note(`导入 ${input.name || '未命名'}：${next.tracks.length} 条人声轨 / ${total} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`);
-  }, [commit, seek, note, stopViewAnim]);
+    replaceDoc(next, {
+      warnings: input.warnings,
+      emptyError: input.warnings.join('；') || '这些轨没有可导入的音符',
+      message: `导入 ${input.name || '未命名'}：${next.tracks.length} 条人声轨 / ${total} 音符 / ${input.tempo}BPM / ${next.ticksPerBeat} PPQ`,
+    });
+  }, [replaceDoc]);
 
   /** 拖拽音素共享边界：按 DS 词时间线目标位置换算用户层偏移，松手落点与预览一致且不动其余块。 */
   const adjustPhonemeBoundary = useCallback((segmentIndex: number, blockIndex: number, boundarySec: number): void => {
@@ -1819,6 +1824,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     noteOff: () => getStudioPlayer().noteOff(),
     setTempo,
     exportMidi,
+    replaceDoc,
     applyMidi,
     applyMidiTracks,
     exportWav,

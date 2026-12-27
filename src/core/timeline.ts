@@ -96,7 +96,7 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
   const trackNotes = track?.notes ?? [];
   const curves = track?.curves ?? emptyCurves(defaultCurveStep(ticksPerBeat));
   const picked = sortNotes(trackNotes).filter((n) => n.start < to && n.start + n.length > from && n.length > 0);
-  const groupVoice = new Map<string, { lyric: string; pinyin: string; syllable?: SyllableSpec; legacyPlan?: LegacyNotePhonemePlan }>();
+  const groupVoice = new Map<string, { lyric: string; pinyin: string; language?: string; syllable?: SyllableSpec; legacyPlan?: LegacyNotePhonemePlan }>();
   for (const note of picked) {
     const explicit = note.syllable !== undefined;
     if ((note.lyric.trim() === '' && !explicit) || groupVoice.has(note.groupId)) continue;
@@ -104,6 +104,7 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
     groupVoice.set(note.groupId, {
       lyric: note.lyric.trim(),
       pinyin: note.pinyin.trim(),
+      ...(note.language !== undefined ? { language: note.language } : {}),
       ...(explicit ? { syllable: note.syllable } : {}),
       ...(legacyPlan ? { legacyPlan } : {}),
     });
@@ -142,6 +143,7 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
       lyric: carrier ? voice.lyric : '',
       pinyin: carrier ? voice.pinyin : '',
       groupId: rest ? `gap:${note.start}` : note.groupId,
+      ...(carrier && voice.language !== undefined ? { language: voice.language } : {}),
       ...(carrier && voice.syllable ? { syllable: voice.syllable } : {}),
       ...(carrier && voice.legacyPlan ? { legacyPlan: voice.legacyPlan } : {}),
     });

@@ -92,9 +92,9 @@ export interface PhonemeBlock {
 }
 
 export interface BuildSegmentPayloadOptions {
-  /** 缺省语言（低于 syllable.language 与 trackLanguage，高于内置 'zh'）。 */
+  /** 缺省语言（低于 syllable.language、note.language 与 trackLanguage，高于内置 'zh'）。 */
   language?: string;
-  /** 当前人声轨缺省语言（低于 syllable.language，高于 options.language）。 */
+  /** 当前人声轨缺省语言（低于 syllable.language 与 note.language，高于 options.language）。 */
   trackLanguage?: string;
   /** 未给时取 segment.headPadSeconds / segment.tailPadSeconds。 */
   headPadSeconds?: number;
@@ -166,7 +166,7 @@ function buildUnits(
 
     const spec = options.planOf ? options.planOf(note.id) : note.syllable;
     const explicit = spec !== null && spec !== undefined;
-    const language = cleanLanguage(spec?.language) ?? defaultLanguage;
+    const language = cleanLanguage(spec?.language) ?? cleanLanguage(note.language) ?? defaultLanguage;
     let tokens: string[] = [REST_PHONEME];
     let pinyin = note.pinyin;
     let isUnknown = false;

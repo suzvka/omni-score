@@ -82,7 +82,7 @@ interface PhonemeUserLayer {
 
 ### 结构化音节与三层音素时长
 
-`omni-score` 不做 G2P，也不绑定具体语言：宿主可直接写 `note.syllable.phonemes`，也可把 `EditorBackend.resolveSyllable` 作为可选发音生产者（显式音素优先，命中时不调用 resolver）。语言优先级为 `syllable.language ?? track.language ?? options.language ?? 'zh'`，并进入默认指纹。
+`omni-score` 不做 G2P，也不绑定具体语言：宿主可直接写 `note.syllable.phonemes`，也可把 `EditorBackend.resolveSyllable` 作为可选发音生产者（显式音素优先，命中时不调用 resolver）。语言优先级为 `syllable.language ?? note.language ?? track.language ?? options.language ?? 'zh'`，并进入默认指纹。
 
 三层模型把“自动先验 / 宿主编辑 / 用户微调”分开存储：
 
@@ -118,6 +118,26 @@ next = applyAutomationDurations(next, [{
 ```
 
 旧版 JSON 的 `note.phonemes: { auto?, edited? }` 仅做运行时兼容读取（按 `legacyPlan` 迁移为下层比例/用户边界比例后走同一投影），新数据只写 `note.syllable`；`setLyric` / `setPinyin` 会清空整组旧 `syllable`，且歌词保留完整 `trim()` 文本不再截成单码点。`mergeSelection` / `splitSelection` 把保留的 `syllable` 归并到组首载体，并按组预算变化等比重建编辑层、保留用户层比例。
+
+## 第三方格式导入导出适配接口
+
+omni-score 核心不内置第三方格式实现，也不维护全局格式注册表；宿主（如 DClilt）用纯函数实现自己的适配器，只要产出 `StudioDoc` 即可进入编辑器与 `.osr` 存储：
+
+- `defineScoreAdapter(adapter)`：轻量同步校验并原样返回适配器（不注册到任何全局表）。契约字段：`id` / `label` / `extensions`（小写带点），导入需成对提供 `parse(bytes)` 与 `toDoc(parsed, { candidateIds })`，导出提供 `fromDoc(doc, { trackId, ... })`。`parse` 返回的对象至少包含 `{ name, candidates: FormatCandidate[], warnings: string[] }`，供宿主做候选挑选与告警展示。
+- `studio.replaceDoc(next, { warnings?, message?, emptyError? })`：`useScoreEditor` 提供的整文档替换入口，校验人声轨非空后走正常 `commit`（触发 `transformCommit`），并重置活动轨、选区、横向滚动与播放头。`applyMidi` / `applyMidiTracks` 内部同样复用它。
+- 音符级语言：`StudioNote.language` 已进入发音语言链，优先级为 `syllable.language` → `note.language` → `track.language` → 选项/编辑器缺省语言。混唱时直接写 `note.language` 即可，不要写空 `phonemes` 的 `syllable`（会被视为显式音节未命中而跳过 G2P）。
+
+```ts
+const adapter = defineScoreAdapter({
+  id: 'demo', label: 'Demo 格式', extensions: ['.demo'],
+  parse: (bytes) => parseDemoToCandidates(bytes), // { name, candidates, warnings, ... }
+  toDoc: (parsed, sel) => buildStudioDocFromCandidate(parsed, sel?.candidateIds?.[0]),
+  fromDoc: (doc, opt) => writeDemoBytes(doc, opt?.trackId),
+});
+const parsed = await adapter.parse!(bytes);
+const next = adapter.toDoc!(parsed, { candidateIds: [parsed.candidates[0].id] });
+studio.replaceDoc(next, { warnings: parsed.warnings });
+```
 
 ## 工程文件（`.osr`）
 

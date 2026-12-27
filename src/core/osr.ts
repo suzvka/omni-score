@@ -174,6 +174,7 @@ function normalizeNote(raw: unknown, path: string, seen: Set<string>): StudioNot
   const lyric = readString(source.lyric, `${path}.lyric`);
   const pinyin = readString(source.pinyin, `${path}.pinyin`);
   const groupId = readString(source.groupId, `${path}.groupId`);
+  const language = readOptionalString(source.language, `${path}.language`);
   const syllable = source.syllable === undefined ? undefined : normalizeSyllable(source.syllable, `${path}.syllable`);
   return {
     ...source,
@@ -184,6 +185,7 @@ function normalizeNote(raw: unknown, path: string, seen: Set<string>): StudioNot
     lyric,
     pinyin,
     groupId,
+    ...(language !== undefined ? { language } : {}),
     ...(syllable !== undefined ? { syllable } : {}),
   } as StudioNote;
 }

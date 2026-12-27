@@ -71,6 +71,8 @@ export interface StudioNote {
   lyric: string;
   /** 发音覆写（宿主 G2P 输入，如拼音）；空 = 按 lyric 解析。 */
   pinyin: string;
+  /** 音符级语言覆写（低于 syllable.language，高于 track.language）。 */
+  language?: string;
   /** 拖音合并：同组相邻音符共用一个音节（契约 groups 的 notes>1）。 */
   groupId: string;
   /** 结构化音节与时长计划（只有组首载体音符的该字段会被读取）。 */
@@ -191,6 +193,8 @@ export interface TimelineNote {
   lyric: string;
   pinyin: string;
   groupId: string;
+  /** 组首载体的音符级语言覆写（低于 syllable.language，高于 track.language）。 */
+  language?: string;
   /** 组首载体携带的结构化音节（含三层时长计划）；非载体无此字段。 */
   syllable?: SyllableSpec;
   /** 旧版 JSON 的 note.phonemes 计划（仅兼容读取，不落新数据）。 */
