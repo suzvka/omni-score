@@ -10,7 +10,7 @@
  */
 import { PADDING_BASE, REST_PHONEME, type TimelineNote } from './types';
 import { HEAD_BOUNDARY_KEY, MIN_PHONEME_SEC, NEXT_BOUNDARY_KEY, type PhonemeBoundaryView, type SegmentPhonemePlanResult } from './phonemes';
-import { phonemeBlocks, type GroupView, type PhonemeBlock } from './segment';
+import { mergeShortRestUnits, phonemeBlocks, type GroupView, type PhonemeBlock } from './segment';
 
 /**
  * 段首尾各补一个 SP 休止音符（各自独立成组）。
@@ -161,6 +161,12 @@ export interface BuildPhrasePhonemeLayoutOptions {
   tailPadSeconds?: number;
   /** 自定义元音判定；缺省按 token 前缀/单元语言查中英元音表（SP/AP 恒为边界）。 */
   isVowel?: (token: string, index: number, unitLanguage: string) => boolean;
+  /**
+   * 是否在构建布局前合并内部短休止（mergeShortRestUnits，<0.2s 且左右非休止的纯 SP 休止并入前一音符）。
+   * 渲染 state 传 true；predictDurations 保持 false/缺省，保证与未合并 payload.syllables 扁平音素 1:1。
+   * 缺省 false；UI 音素条（phrasePhonemeLane / phrasePhonemeBlocks）始终按未合并视图构建，忽略此项。
+   */
+  mergeShortRests?: boolean;
 }
 
 /**
@@ -204,10 +210,12 @@ export interface PhrasePhonemeLayout {
 
 export function buildPhrasePhonemeLayout(
   segmentNotes: readonly TimelineNote[],
-  payload: PhrasePhonemePayloadView,
+  inputPayload: PhrasePhonemePayloadView,
   options: BuildPhrasePhonemeLayoutOptions = {},
 ): PhrasePhonemeLayout {
-  const notes = [...segmentNotes];
+  const merged = options.mergeShortRests ? mergeShortRestUnits(segmentNotes, inputPayload) : null;
+  const payload: PhrasePhonemePayloadView = merged ? merged.payload : inputPayload;
+  const notes = merged ? merged.notes : [...segmentNotes];
   if (!notes.length || payload.members.length !== payload.syllables.length) {
     throw new Error('乐句发音时间线：segment.notes 非空且 payload.members/syllables 等长是必需条件');
   }
@@ -529,7 +537,8 @@ export function phrasePhonemeBlocks(
   const base = phonemeBlocks(groups, payload.effective ?? []);
   let layout: PhrasePhonemeLayout;
   try {
-    layout = buildPhrasePhonemeLayout(segmentNotes, payload, options);
+    // 音素条块必须与未合并的 groups / payload.effective 一一对应，忽略 mergeShortRests。
+    layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
   } catch {
     return base;
   }
@@ -563,7 +572,7 @@ function buildPhraseLane(
   const blocks = phrasePhonemeBlocks(groups, segmentNotes, payload, options);
   let layout: PhrasePhonemeLayout;
   try {
-    layout = buildPhrasePhonemeLayout(segmentNotes, payload, options);
+    layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
   } catch {
     return { blocks, boundaries: plan.boundaries };
   }

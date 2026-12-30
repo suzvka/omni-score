@@ -94,6 +94,8 @@ interface PhonemeUserLayer {
 
 段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`，保证段内总时长严格守恒、所有时长有限非负，并返回计划时间线上的边界元数据与下层基准 `baseEffective`；编辑器音素行与渲染逐音素时长的展示、拖拽统一由扁平时间线的 `buildPhrasePhonemeLayout` / `phrasePhonemeLane` / `planPhraseBoundaryOffset` 承接（仅相邻两休止块之间的边界锁定）。
 
+短内部休止合并（纯函数，用于渲染 `state` 契约）：`isShortInteriorRest(durationSec, hasLeftNote, hasRightNote)` 与 `SHORT_REST_MERGE_SECONDS`（`0.2`）定义「左右紧邻非休止音符、自身 `< 0.2s`」口径；`mergeShortRestUnits(notes, payload)` 把满足条件的纯 `SP` 休止并入前一音符（`durSec` 与 `endTick` 同步顺延），从 `members` / `syllables` 剔除对应单元，其 `effective` / `baseEffective` 预算并入前一保留单元末音素，并同步过滤等长的 `userOffsets`（首尾休止、`AP`、相邻其他休止不动）。`buildPhrasePhonemeLayout(notes, payload, { mergeShortRests: true })` 在布局前自动执行该合并，默认 `false`。**渲染与预测必须区分**：`predictDurations` 链路不要合并（保持 `mergeShortRests: false`），否则返回的逐音素时长不再与未合并的 `payload.syllables` 扁平音素 1:1；编辑器 UI 音素条 `phrasePhonemeLane` / `phrasePhonemeBlocks` 始终按未合并视图构建。
+
 宿主/工具写接口（均为纯函数）：
 
 - `applySyllableUnits(doc, inputs, trackId?)`：批量写入 `{ noteIds, phonemes, language?, label? }`，写入组首载体；校验非空 token、同组、完整覆盖连续拖音组；签名不变保留有效编辑/用户层，首音素或显式语言变化时清理前一相邻单元的 `'next'` 偏移。

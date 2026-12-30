@@ -19,6 +19,7 @@ import {
   type SparseCurve,
   type Syllable,
   type SyllableSpec,
+  type TimelineNote,
 } from './types';
 
 export interface PhonemeResolution {
@@ -103,6 +104,123 @@ export interface BuildSegmentPayloadOptions {
   planOf?: SyllablePlanLookup;
   /** 活动人声轨的自定义曲线层（原样进 payload.curveLayers）。 */
   curveLayers?: Record<string, SparseCurve>;
+}
+
+/** 内部短休止合并阈值（秒）：时长 < 0.2s 且左右紧邻非休止实音的纯 SP 休止并入前一音符。 */
+export const SHORT_REST_MERGE_SECONDS = 0.2;
+
+/** 两侧都有非休止音符的过短休止判定：自身时长 < 0.2s；段首/尾休止、时长恰为 0.2s 不合并。 */
+export function isShortInteriorRest(durationSec: number, hasLeftNote: boolean, hasRightNote: boolean): boolean {
+  return hasLeftNote && hasRightNote && durationSec >= 0 && durationSec < SHORT_REST_MERGE_SECONDS;
+}
+
+/** mergeShortRestUnits 所需的最小载荷视图（SegmentPayload 与 PhrasePhonemePayloadView 均满足）。 */
+export interface ShortRestPayloadView {
+  syllables: readonly { phonemes: readonly string[] }[];
+  members: readonly (readonly string[])[];
+  effective?: readonly number[];
+  baseEffective?: readonly number[];
+  userOffsets?: readonly (Record<string, number> | undefined)[];
+}
+
+function isPureSpTokens(tokens: readonly string[] | undefined): boolean {
+  return Array.isArray(tokens)
+    && tokens.length > 0
+    && tokens.every((token) => {
+      const trimmed = String(token ?? '').trim();
+      const slash = trimmed.indexOf('/');
+      return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toUpperCase() === REST_PHONEME;
+    });
+}
+
+/**
+ * 合并段内短内部休止（纯函数，不改写入参）：
+ * - 满足 isShortInteriorRest 且对应单元为单个纯 SP 休止成员的音符并入前一音符
+ *   （durSec 累加、endTick 顺延到休止末尾，后续音符绝对起点不变）；
+ * - 同步从 members / syllables 剔除对应休止单元，其 effective / baseEffective
+ *   预算并入前一保留单元末音素，userOffsets 若与 syllables 等长也同步剔除，保持同序；
+ * - 首尾休止、AP/含非 SP token 的休止单元、与呼吸或其他休止相邻的休止原样保留。
+ *
+ * 注意：合并后 members 不再覆盖 segment.notes 中的全部被剔除休止 id，也不与未合并的
+ * predictDurations 输出 1:1；时长预测链路请传 mergeShortRests: false / 不调用本函数。
+ */
+export function mergeShortRestUnits<T extends ShortRestPayloadView>(
+  notes: readonly TimelineNote[],
+  payload: T,
+): { notes: TimelineNote[]; payload: T } {
+  const unitIndexById = new Map<string, number>();
+  payload.members.forEach((ids, unitIndex) => {
+    ids.forEach((id) => {
+      if (!unitIndexById.has(id)) unitIndexById.set(id, unitIndex);
+    });
+  });
+
+  const dropUnits = new Set<number>();
+  const dropNoteIds = new Set<string>();
+  for (let i = 0; i < notes.length; i += 1) {
+    const note = notes[i]!;
+    if (!note.rest) continue;
+    const leftNote = i > 0 && !notes[i - 1]!.rest;
+    const rightNote = i + 1 < notes.length && !notes[i + 1]!.rest;
+    if (!isShortInteriorRest(note.durSec, leftNote, rightNote)) continue;
+    const unitIndex = unitIndexById.get(note.id);
+    if (unitIndex === undefined || dropUnits.has(unitIndex)) continue;
+    const ids = payload.members[unitIndex]!;
+    if (ids.length !== 1 || ids[0] !== note.id) continue;
+    if (!isPureSpTokens(payload.syllables[unitIndex]?.phonemes)) continue;
+    dropUnits.add(unitIndex);
+    dropNoteIds.add(note.id);
+  }
+  if (dropUnits.size === 0) return { notes: [...notes], payload };
+
+  const mergedNotes: TimelineNote[] = [];
+  for (const note of notes) {
+    if (dropNoteIds.has(note.id)) {
+      const prev = mergedNotes[mergedNotes.length - 1]!;
+      mergedNotes[mergedNotes.length - 1] = { ...prev, endTick: note.endTick, durSec: prev.durSec + note.durSec };
+    } else {
+      mergedNotes.push(note);
+    }
+  }
+
+  const foldDurations = (values: readonly number[] | undefined): number[] | undefined => {
+    if (!Array.isArray(values)) return undefined;
+    const totalTokens = payload.syllables.reduce((sum, syllable) => sum + syllable.phonemes.length, 0);
+    if (values.length !== totalTokens) return values.slice();
+    const out: number[] = [];
+    let cursor = 0;
+    payload.syllables.forEach((syllable, unitIndex) => {
+      const count = syllable.phonemes.length;
+      const slice = values.slice(cursor, cursor + count);
+      cursor += count;
+      if (dropUnits.has(unitIndex)) {
+        const extra = slice.reduce((sum, value) => sum + value, 0);
+        if (out.length > 0) out[out.length - 1] += extra;
+        return;
+      }
+      out.push(...slice);
+    });
+    return out;
+  };
+
+  const effective = foldDurations(payload.effective);
+  const baseEffective = foldDurations(payload.baseEffective);
+  const keepUnit = (_value: unknown, unitIndex: number): boolean => !dropUnits.has(unitIndex);
+  const filteredUserOffsets = Array.isArray(payload.userOffsets) && payload.userOffsets.length === payload.syllables.length
+    ? payload.userOffsets.filter(keepUnit)
+    : undefined;
+
+  return {
+    notes: mergedNotes,
+    payload: {
+      ...payload,
+      syllables: payload.syllables.filter(keepUnit),
+      members: payload.members.filter(keepUnit).map((ids) => [...ids]),
+      ...(effective ? { effective } : {}),
+      ...(baseEffective ? { baseEffective } : {}),
+      ...(filteredUserOffsets ? { userOffsets: filteredUserOffsets } : {}),
+    } as T,
+  };
 }
 
 interface Unit {
