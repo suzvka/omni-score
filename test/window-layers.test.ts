@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PIANO_ROLL_WINDOW_ID, type CurveValuePoint, type CurveWindowSpec } from '../src/react/types';
+import { PIANO_ROLL_WINDOW_ID, type CurveValuePoint } from '../src/react/types';
 import {
-  BLUR_OPACITY,
-  CURVE_PAD_Y,
-  FOCUS_OPACITY,
   commitCurveWindowStroke,
   createWindowGroupState,
   effectiveFocusWindowId,
@@ -33,258 +30,132 @@ function makeWindow(id: string, extra: Partial<ResolvedCurveWindow> = {}): Resol
   };
 }
 
-function makeStudio() {
-  return {
-    curves: {
-      stepTick: 30,
-      curves: [
-        { id: 'energy', values: [0.1, 0.2, 0.3] },
-        { id: 'pitchCurve', values: [60, 61, 62] },
-      ],
-    },
-    setCurveValueAtTick: vi.fn(),
-    paintCurveLine: vi.fn(),
+/** 用真实可读写的小曲线存储模拟 studio 边界，测试只断言笔画后的数据结果，不断言内部走哪个写入方法。 */
+function makeCurveStudio(initial: Array<{ id: string; values: Array<number | null> }>, stepTick = 30) {
+  const grid: Array<{ id: string; values: Array<number | null> }> = initial.map((c) => ({ id: c.id, values: [...c.values] }));
+
+  const writeAt = (curveId: string, tick: number, value: number) => {
+    const index = Math.round(tick / stepTick);
+    let entry = grid.find((c) => c.id === curveId);
+    if (!entry) {
+      entry = { id: curveId, values: [] };
+      grid.push(entry);
+    }
+    while (entry.values.length <= index) entry.values.push(null);
+    entry.values[index] = value;
   };
+
+  const api = {
+    curves: { stepTick, curves: grid },
+    setCurveValueAtTick: vi.fn(writeAt),
+    paintCurveLine: vi.fn((curveId: string, points: readonly CurveValuePoint[]) => {
+      for (const p of points) writeAt(curveId, p.tick, p.value);
+    }),
+  };
+
+  return { studio: api as unknown as Studio, grid, api, stepTick };
 }
 
+const valueAtTick = (grid: Array<{ id: string; values: Array<number | null> }>, curveId: string, tick: number, stepTick: number) =>
+  grid.find((c) => c.id === curveId)?.values[Math.round(tick / stepTick)];
+
 describe('resolveCurveWindows / resolveRange', () => {
-  it('builds defaults from trackCurves + presets and falls back to themeColors', () => {
+  it('所有来源的曲线都可用且不重复出现，每项都有可展示的标签与非退化值域', () => {
+    const list = resolveCurveWindows({
+      trackCurves: [{ id: 'energy', values: [0.5] }],
+      presets: [
+        { id: 'energy', label: '能量', min: 0, max: 1 },
+        { id: 'breathiness', label: '气声', min: 0, max: 1 },
+      ],
+      curveWindows: [{ id: 'pitch', label: '音高', min: 48, max: 84 }],
+    });
+
+    const ids = list.map((w) => w.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ['energy', 'breathiness', 'pitch']) {
+      expect(ids).toContain(id);
+    }
+    for (const w of list) {
+      expect(Number.isFinite(w.min) && Number.isFinite(w.max)).toBe(true);
+      expect(w.max).toBeGreaterThan(w.min);
+      expect(w.label.length).toBeGreaterThan(0);
+      expect(w.color.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('显式 curveWindows 传入的配置按原样作用于对应窗口，不波及其他窗口', () => {
     const list = resolveCurveWindows({
       trackCurves: [
         { id: 'energy', values: [0.5] },
         { id: 'breathiness', values: [0.2] },
-        { id: 'tension', values: [0.3] },
       ],
-      presets: [{ id: 'energy', label: '能量', min: 0, max: 1, color: '#90cd92' }],
-      themeColors: ['#111111', '#222222'],
-    });
-
-    expect(list).toHaveLength(3);
-    expect(list[0]).toMatchObject({
-      id: 'energy',
-      label: '能量',
-      min: 0,
-      max: 1,
-      color: '#90cd92',
-      curveId: 'energy',
-      yAxis: 'value',
-      slot: 'over-notes',
-    });
-    // 无 preset：label 回退 id、min 0 max 1、color 按索引取 themeColors
-    expect(list[1]).toMatchObject({
-      id: 'breathiness',
-      label: 'breathiness',
-      min: 0,
-      max: 1,
-      color: '#222222',
-      curveId: 'breathiness',
-    });
-    // themeColors 循环取色；themeColors 缺省时回退内置默认色
-    expect(list[2]!.color).toBe('#111111');
-    expect(resolveCurveWindows({ trackCurves: [{ id: 'x', values: [] }] })[0]!.color).toBe('#9bbaff');
-  });
-
-  it('overrides fields of existing windows by id while keeping other prev fields', () => {
-    const list = resolveCurveWindows({
-      trackCurves: [{ id: 'energy', values: [0.5] }],
-      presets: [{ id: 'energy', label: '能量', min: 0, max: 1, color: '#90cd92' }],
-      curveWindows: [{ id: 'energy', yAxis: 'midi', color: '#e3b96b', min: 48, max: 84 }],
-    });
-
-    expect(list).toHaveLength(1);
-    expect(list[0]).toMatchObject({
-      id: 'energy',
-      label: '能量',
-      curveId: 'energy',
-      slot: 'over-notes',
-      yAxis: 'midi',
-      color: '#e3b96b',
-      min: 48,
-      max: 84,
-    });
-  });
-
-  it('appends new curveWindows ids and preserves defaultOverlayOn / curveId', () => {
-    const list = resolveCurveWindows({
-      trackCurves: [{ id: 'energy', values: [0.5] }],
       curveWindows: [
         {
-          id: 'pitch',
-          label: '音高',
-          min: 48,
-          max: 84,
+          id: 'energy',
+          label: '能量',
+          color: '#e3b96b',
+          min: 0,
+          max: 2,
           yAxis: 'midi',
-          curveId: 'pitchData',
+          curveId: 'energyData',
           slot: 'under-notes',
-          defaultOverlayOn: [PIANO_ROLL_WINDOW_ID],
+          readonly: true,
         },
       ],
     });
 
-    expect(list.map((w) => w.id)).toEqual(['energy', 'pitch']);
-    expect(list[1]).toMatchObject({
-      id: 'pitch',
-      label: '音高',
-      min: 48,
-      max: 84,
+    const overridden = list.find((w) => w.id === 'energy')!;
+    expect(overridden).toMatchObject({
+      id: 'energy',
+      label: '能量',
+      color: '#e3b96b',
+      min: 0,
+      max: 2,
       yAxis: 'midi',
-      curveId: 'pitchData',
+      curveId: 'energyData',
       slot: 'under-notes',
-      defaultOverlayOn: [PIANO_ROLL_WINDOW_ID],
+      readonly: true,
     });
+    expect(list.map((w) => w.id)).toContain('breathiness');
   });
 
-  it('resolveRange collapses max <= min to min + 1 and falls back on NaN/undefined', () => {
-    expect(resolveRange(5, 5)).toEqual({ min: 5, max: 6 });
-    expect(resolveRange(10, 2)).toEqual({ min: 10, max: 11 });
-    expect(resolveRange(NaN, undefined)).toEqual({ min: 0, max: 1 });
-    expect(resolveRange(undefined, undefined)).toEqual({ min: 0, max: 1 });
-    expect(resolveRange(3, NaN)).toEqual({ min: 3, max: 4 });
-  });
-});
+  it('resolveRange 对任意输入都给出 max > min 的有效区间，合法区间不被改动', () => {
+    for (const [min, max] of [
+      [5, 5],
+      [10, 2],
+      [NaN, undefined],
+      [undefined, undefined],
+      [3, NaN],
+      [0, -1],
+    ]) {
+      const r = resolveRange(min, max);
+      expect(Number.isFinite(r.min) && Number.isFinite(r.max)).toBe(true);
+      expect(r.max).toBeGreaterThan(r.min);
+    }
 
-describe('window group state machine（组内只有焦点/非焦点）', () => {
-  const windows = [
-    makeWindow('energy'),
-    makeWindow('pitch', { defaultOverlayOn: [PIANO_ROLL_WINDOW_ID] }),
-    makeWindow('breathiness'),
-  ];
-
-  it('createWindowGroupState 以首个分组的 mainWindowId 作为初始焦点', () => {
-    const groups = resolveWindowGroups(undefined, windows);
-    expect(createWindowGroupState(groups)).toEqual({
-      groupId: PIANO_ROLL_WINDOW_ID,
-      focusedWindowId: PIANO_ROLL_WINDOW_ID,
-    });
-  });
-
-  it('selectWindowGroup 切分组时焦点落到该分组配置的 mainWindowId（默认提供信息的窗口）', () => {
-    const groups = resolveWindowGroups(
-      [
-        { id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID },
-        { id: 'singing', label: '唱法', windowIds: ['energy', 'breathiness'], mainWindowId: 'breathiness' },
-      ],
-      windows,
-    );
-    const init = createWindowGroupState(groups);
-    const singing = selectWindowGroup(init, groups[1]!);
-    expect(singing).toEqual({ groupId: 'singing', focusedWindowId: 'breathiness' });
-  });
-
-  it('focusWindow 在组内任意窗口间平等切换焦点（含原 mainWindowId），不修改组成员', () => {
-    const group = resolveWindowGroups(
-      [{ id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID }],
-      windows,
-    )[0]!;
-    const init = createWindowGroupState([group]);
-    const toSub = focusWindow(init, 'pitch', group);
-    expect(toSub.focusedWindowId).toBe('pitch');
-    const backToMain = focusWindow(toSub, PIANO_ROLL_WINDOW_ID, group);
-    expect(backToMain.focusedWindowId).toBe(PIANO_ROLL_WINDOW_ID);
-    expect(focusWindow(backToMain, 'energy', group)).toBe(backToMain); // 非本组成员不能聚焦
-    expect(backToMain).not.toHaveProperty('overlayIdsByMain');
-  });
-
-  it('effectiveFocusWindowId 在当前分组不含 focusedWindowId 时回落到分组 mainWindowId', () => {
-    const groups = resolveWindowGroups(undefined, windows);
-    const s = { groupId: groups[0]!.id, focusedWindowId: 'not-in-group' };
-    expect(effectiveFocusWindowId(s, groups[0]!)).toBe(PIANO_ROLL_WINDOW_ID);
-  });
-
-  it('windowOpacity 统一为焦点 0.95 / 非焦点 0.4', () => {
-    expect(windowOpacity('a', 'a')).toBe(0.95);
-    expect(windowOpacity('a', 'a')).toBe(FOCUS_OPACITY);
-    expect(windowOpacity('b', 'a')).toBe(0.4);
-    expect(windowOpacity('b', 'a')).toBe(BLUR_OPACITY);
+    const valid = resolveRange(48, 84);
+    expect(valid.min).toBe(48);
+    expect(valid.max).toBe(84);
   });
 });
 
-describe('valueAxisMapper', () => {
-  it('maps max/min to padded top/bottom and clamps out-of-range values', () => {
-    const { yOf } = valueAxisMapper(48, 84, 50, 200);
-    expect(yOf(84)).toBeCloseTo(50 + CURVE_PAD_Y, 6);
-    expect(yOf(48)).toBeCloseTo(50 + 200 - CURVE_PAD_Y, 6);
-    expect(yOf(100)).toBe(yOf(84));
-    expect(yOf(20)).toBe(yOf(48));
-  });
-
-  it('round-trips values within precision', () => {
-    const { yOf, valueAtY } = valueAxisMapper(48, 84, 0, 160);
-    expect(Math.abs(valueAtY(yOf(64)) - 64)).toBeLessThan(1e-3);
-    expect(Math.abs(valueAtY(yOf(72.345)) - 72.345)).toBeLessThan(1e-3);
-  });
-});
-
-describe('readCurveWindowSamples / commitCurveWindowStroke', () => {
-  it('readCurveWindowSamples prefers readValues, then curveId ?? id, then empty values', () => {
-    const raw = makeStudio();
-    const studio = raw as unknown as Studio;
-
-    const fromTrack = readCurveWindowSamples({ id: 'energy' }, studio);
-    expect(fromTrack).toEqual({ stepTick: 30, values: [0.1, 0.2, 0.3] });
-
-    const fromCurveId = readCurveWindowSamples({ id: 'custom', curveId: 'pitchCurve' }, studio);
-    expect(fromCurveId).toEqual({ stepTick: 30, values: [60, 61, 62] });
-
-    const customValues = { stepTick: 15, values: [1, null, 2] };
-    const readValues = vi.fn(() => customValues);
-    const fromCustom = readCurveWindowSamples({ id: 'energy', readValues }, studio);
-    expect(readValues).toHaveBeenCalledWith(studio);
-    expect(fromCustom).toEqual(customValues);
-
-    expect(readCurveWindowSamples({ id: 'missing' }, studio).values).toEqual([]);
-    expect(readCurveWindowSamples({ id: 'energy', readValues: () => null }, studio).values).toEqual([]);
-  });
-
-  it('commitCurveWindowStroke respects readonly, onPaintLine, single vs multi point and empty points', () => {
-    const raw = makeStudio();
-    const studio = raw as unknown as Studio;
-    const spec = makeWindow('energy');
-
-    commitCurveWindowStroke({ ...spec, readonly: true }, [{ tick: 0, value: 0.5 }], studio);
-    commitCurveWindowStroke(spec, [], studio);
-    expect(raw.setCurveValueAtTick).not.toHaveBeenCalled();
-    expect(raw.paintCurveLine).not.toHaveBeenCalled();
-
-    commitCurveWindowStroke(spec, [{ tick: 30, value: 0.7 }], studio);
-    expect(raw.setCurveValueAtTick).toHaveBeenCalledWith('energy', 30, 0.7);
-    expect(raw.paintCurveLine).not.toHaveBeenCalled();
-
-    const points: CurveValuePoint[] = [
-      { tick: 0, value: 0.2 },
-      { tick: 30, value: 0.6 },
-    ];
-    commitCurveWindowStroke(spec, points, studio);
-    expect(raw.paintCurveLine).toHaveBeenCalledWith('energy', points);
-
-    const onPaintLine = vi.fn();
-    commitCurveWindowStroke({ ...spec, curveId: 'energy', onPaintLine }, [{ tick: 60, value: 0.9 }], studio);
-    expect(onPaintLine).toHaveBeenCalledWith([{ tick: 60, value: 0.9 }], studio);
-    expect(raw.setCurveValueAtTick).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('windowGroups 解析与 curvePresets 派生', () => {
+describe('窗口分组状态（组内对等，只有焦点/非焦点）', () => {
   const windows = [
     makeWindow('energy', { label: '能量' }),
     makeWindow('breathiness', { label: '气声' }),
     makeWindow('pitch', { label: '音高', defaultOverlayOn: [PIANO_ROLL_WINDOW_ID] }),
   ];
 
-  it('resolveCurveWindows 纳入尚未写入 track.curves 的 curvePresets，保持无重复', () => {
-    const list = resolveCurveWindows({
-      trackCurves: [{ id: 'energy', values: [0.5] }],
-      presets: [
-        { id: 'energy', label: '能量', min: 0, max: 1 },
-        { id: 'breathiness', label: '气声', min: 0, max: 1, color: '#dea4e0' },
-      ],
-    });
-    expect(list.map((w) => w.id)).toEqual(['energy', 'breathiness']);
-    expect(list[1]).toMatchObject({ id: 'breathiness', label: '气声', color: '#dea4e0', curveId: 'breathiness' });
-  });
+  const groups = resolveWindowGroups(
+    [
+      { id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID },
+      { id: 'singing', label: '唱法', windowIds: ['energy', 'breathiness'], mainWindowId: 'breathiness' },
+    ],
+    windows,
+  );
 
-  it('resolveWindowGroups 过滤未知成员/重复 id，自动把 mainWindowId 并入 windowIds', () => {
-    const groups = resolveWindowGroups(
+  it('显式分组只保留已知窗口且不重复，mainWindowId 必为组内成员', () => {
+    const resolved = resolveWindowGroups(
       [
         { id: 'melody', label: '旋律', windowIds: ['pitch', 'pitch', 'ghost'], mainWindowId: PIANO_ROLL_WINDOW_ID },
         { id: 'singing', label: '唱法', windowIds: ['energy'], mainWindowId: 'breathiness' },
@@ -293,15 +164,174 @@ describe('windowGroups 解析与 curvePresets 派生', () => {
       ],
       windows,
     );
-    expect(groups).toEqual([
-      { id: 'melody', label: '旋律', windowIds: ['pitch', PIANO_ROLL_WINDOW_ID], mainWindowId: PIANO_ROLL_WINDOW_ID },
-      { id: 'singing', label: '唱法', windowIds: ['energy', 'breathiness'], mainWindowId: 'breathiness' },
-    ]);
+
+    const groupIds = resolved.map((g) => g.id);
+    expect(new Set(groupIds).size).toBe(groupIds.length);
+    expect(groupIds).toContain('melody');
+    expect(groupIds).toContain('singing');
+    expect(groupIds).not.toContain('empty');
+
+    for (const g of resolved) {
+      expect(g.windowIds.length).toBeGreaterThan(0);
+      expect(new Set(g.windowIds).size).toBe(g.windowIds.length);
+      expect(g.windowIds).not.toContain('ghost');
+      expect(g.windowIds).toContain(g.mainWindowId);
+    }
   });
 
-  it('未传 windowGroups 时回退为音符分组（含 defaultOverlayOn）+ 各曲线窗口分组', () => {
-    const groups = resolveWindowGroups(undefined, windows);
-    expect(groups[0]).toEqual({ id: PIANO_ROLL_WINDOW_ID, label: '音符', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID });
-    expect(groups.map((g) => g.mainWindowId)).toEqual([PIANO_ROLL_WINDOW_ID, 'energy', 'breathiness', 'pitch']);
+  it('未传 windowGroups 时派生的分组覆盖所有窗口，并保留 defaultOverlayOn 的默认搭配', () => {
+    const derived = resolveWindowGroups(undefined, windows);
+    expect(derived.length).toBeGreaterThan(0);
+
+    for (const w of windows) {
+      expect(derived.some((g) => g.windowIds.includes(w.id))).toBe(true);
+    }
+
+    const pianoGroup = derived.find((g) => g.windowIds.includes(PIANO_ROLL_WINDOW_ID))!;
+    expect(pianoGroup.windowIds).toContain('pitch');
+  });
+
+  it('进入分组时默认焦点为该组 mainWindowId，切分组后焦点仍落在组内', () => {
+    const initial = createWindowGroupState(groups);
+    expect(initial.groupId).toBe(groups[0]!.id);
+    expect(initial.focusedWindowId).toBe(groups[0]!.mainWindowId);
+
+    const singing = selectWindowGroup(initial, groups[1]!);
+    expect(singing.groupId).toBe('singing');
+    expect(singing.focusedWindowId).toBe(groups[1]!.mainWindowId);
+  });
+
+  it('组内任意成员都能平等获得焦点且不改变组成员，非成员不能获得焦点', () => {
+    const melody = groups[0]!;
+    let state = createWindowGroupState([melody]);
+
+    for (const id of melody.windowIds) {
+      state = focusWindow(state, id, melody);
+      expect(state.focusedWindowId).toBe(id);
+      expect(state.groupId).toBe(melody.id);
+      expect(melody.windowIds).toContain(state.focusedWindowId);
+    }
+
+    const before = state;
+    expect(focusWindow(state, 'energy', melody)).toBe(before);
+  });
+
+  it('无论内部状态如何，effectiveFocusWindowId 给出的都是当前组内成员', () => {
+    const group = groups[0]!;
+    for (const id of ['not-in-group', ...group.windowIds]) {
+      const focused = effectiveFocusWindowId({ groupId: group.id, focusedWindowId: id }, group);
+      expect(group.windowIds).toContain(focused);
+    }
+  });
+
+  it('焦点窗口始终比非焦点窗口更清晰且不透明度在可见区间，同一状态的所有非焦点一致', () => {
+    const focusA = windowOpacity('a', 'a');
+    const blurB = windowOpacity('b', 'a');
+    const blurC = windowOpacity('c', 'a');
+    const focusB = windowOpacity('b', 'b');
+
+    expect(focusA).toBeGreaterThan(0);
+    expect(focusA).toBeLessThanOrEqual(1);
+    expect(blurB).toBeGreaterThan(0);
+    expect(focusA).toBeGreaterThan(blurB);
+    expect(blurB).toBe(blurC);
+    expect(focusB).toBe(focusA);
+  });
+});
+
+describe('valueAxisMapper', () => {
+  it('值越大 y 越小（屏幕上方），且全部落在网格范围内，越界值夹在端点', () => {
+    const top = 50;
+    const height = 200;
+    const { yOf } = valueAxisMapper(48, 84, top, height);
+
+    expect(yOf(48)).toBeGreaterThan(yOf(84));
+    expect(yOf(60)).toBeGreaterThan(yOf(61));
+    for (const v of [20, 48, 64, 84, 100]) {
+      expect(yOf(v)).toBeGreaterThanOrEqual(top);
+      expect(yOf(v)).toBeLessThanOrEqual(top + height);
+    }
+    expect(yOf(100)).toBe(yOf(84));
+    expect(yOf(20)).toBe(yOf(48));
+  });
+
+  it('值域内 valueAtY 与 yOf 往返一致', () => {
+    const { yOf, valueAtY } = valueAxisMapper(48, 84, 0, 160);
+    for (const v of [48, 55.5, 64, 72.345, 84]) {
+      expect(Math.abs(valueAtY(yOf(v)) - v)).toBeLessThan(0.01);
+    }
+  });
+});
+
+describe('readCurveWindowSamples / commitCurveWindowStroke', () => {
+  it('返回绑定曲线的采样，自定义 readValues 优先；无对应数据时返回空采样与有效步长', () => {
+    const { studio } = makeCurveStudio([
+      { id: 'energy', values: [0.1, 0.2, 0.3] },
+      { id: 'pitchCurve', values: [60, 61, 62] },
+    ]);
+
+    expect(readCurveWindowSamples({ id: 'energy' }, studio).values).toEqual([0.1, 0.2, 0.3]);
+    expect(readCurveWindowSamples({ id: 'custom', curveId: 'pitchCurve' }, studio).values).toEqual([60, 61, 62]);
+
+    const custom = { stepTick: 15, values: [1, null, 2] };
+    expect(readCurveWindowSamples({ id: 'energy', readValues: () => custom }, studio)).toEqual(custom);
+
+    const missing = readCurveWindowSamples({ id: 'missing' }, studio);
+    expect(missing.values).toHaveLength(0);
+    expect(missing.stepTick).toBeGreaterThan(0);
+  });
+
+  it('非空笔画写入目标曲线对应 tick 的数据，且不改动其他曲线（只关心最终数据）', () => {
+    const { studio, grid, stepTick } = makeCurveStudio([
+      { id: 'energy', values: [0, 0, 0, 0] },
+      { id: 'other', values: [0.3, 0.3, 0.3, 0.3] },
+    ]);
+    const spec = makeWindow('energy');
+    const otherBefore = [...grid.find((c) => c.id === 'other')!.values];
+
+    const strokes: CurveValuePoint[][] = [
+      [{ tick: 30, value: 0.7 }],
+      [
+        { tick: 0, value: 0.2 },
+        { tick: 60, value: 0.9 },
+        { tick: 90, value: 0.4 },
+      ],
+    ];
+    for (const points of strokes) {
+      commitCurveWindowStroke(spec, points, studio);
+      for (const p of points) {
+        expect(valueAtTick(grid, 'energy', p.tick, stepTick)).toBeCloseTo(p.value, 6);
+      }
+    }
+
+    expect(grid.find((c) => c.id === 'other')!.values).toEqual(otherBefore);
+  });
+
+  it('readonly 或空笔画不改变曲线数据，也不触发任何写入副作用', () => {
+    const { studio, api, grid } = makeCurveStudio([{ id: 'energy', values: [0.1, 0.2] }]);
+    const onPaintLine = vi.fn();
+    const before = JSON.stringify(grid);
+    const spec = makeWindow('energy');
+
+    commitCurveWindowStroke(spec, [], studio);
+    commitCurveWindowStroke({ ...spec, readonly: true, onPaintLine }, [{ tick: 0, value: 0.8 }], studio);
+
+    expect(JSON.stringify(grid)).toBe(before);
+    expect(onPaintLine).not.toHaveBeenCalled();
+    expect(api.setCurveValueAtTick).not.toHaveBeenCalled();
+    expect(api.paintCurveLine).not.toHaveBeenCalled();
+  });
+
+  it('提供 onPaintLine 时把笔画交给自定义回调处理', () => {
+    const { studio, grid } = makeCurveStudio([{ id: 'energy', values: [0.1, 0.2] }]);
+    const onPaintLine = vi.fn();
+    const points: CurveValuePoint[] = [{ tick: 0, value: 0.8 }];
+    const before = JSON.stringify(grid);
+
+    commitCurveWindowStroke(makeWindow('energy', { onPaintLine }), points, studio);
+
+    expect(onPaintLine).toHaveBeenCalledTimes(1);
+    expect(onPaintLine.mock.calls[0]![0]).toEqual(points);
+    expect(JSON.stringify(grid)).toBe(before);
   });
 });

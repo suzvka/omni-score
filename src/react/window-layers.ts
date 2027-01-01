@@ -1,5 +1,5 @@
 /**
- * 主窗口 / 叠加子窗口的纯函数状态机与映射工具（无 React、无 DOM，便于单测）。
+ * 窗口分组 / 曲线窗口的纯函数状态机与映射工具（无 React、无 DOM，便于单测）。
  */
 import { PIANO_ROLL_WINDOW_ID, type CurvePreset, type CurveValuePoint, type CurveWindowSpec, type WindowGroup } from './types';
 import type { Studio } from './use-score-editor';
@@ -200,7 +200,7 @@ export function effectiveFocusWindowId(state: WindowGroupState, group: ResolvedW
   return group.windowIds.includes(state.focusedWindowId) ? state.focusedWindowId : group.mainWindowId;
 }
 
-/** 统一不透明度：焦点 0.9（90%），非焦点 0.6（60%）。 */
+/** 统一不透明度：焦点取 FOCUS_OPACITY、非焦点取 BLUR_OPACITY（焦点高于非焦点）。 */
 export function windowOpacity(windowId: string, focusedWindowId: string): number {
   return windowId === focusedWindowId ? FOCUS_OPACITY : BLUR_OPACITY;
 }
