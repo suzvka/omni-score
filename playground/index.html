@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>omni-score visual playground</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      html, body, #root { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #111317; }
+      .pg-bar { height: 30px; display: flex; align-items: center; gap: 12px; padding: 0 10px; background: #181a20; color: #bfc4ce; font: 12px system-ui, sans-serif; border-bottom: 1px solid rgba(255,255,255,0.08); }
+      .pg-bar button { height: 22px; padding: 0 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.14); background: transparent; color: inherit; cursor: pointer; font-size: 11px; }
+      .pg-bar button[data-active="true"] { background: rgba(155,186,255,0.2); border-color: rgba(155,186,255,0.5); }
+      .pg-host { height: calc(100% - 30px); display: flex; }
+      body.pg-clean .pg-bar { display: none; }
+      body.pg-clean .pg-host { height: 100%; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/bundle.js"></script>
+  </body>
+</html>

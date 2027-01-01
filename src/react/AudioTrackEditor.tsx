@@ -12,33 +12,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import type { AudioClip, AudioTrack } from '../core/types';
-import { secToTick } from '../core/timeline';
+import { secToTick, tickToSec } from '../core/timeline';
 import { getAudioAsset, type AudioAsset } from './audio-assets';
 import type { Studio } from './use-score-editor';
+import { baseColorOf, EDITOR_FONTS, useEditorTheme, withAlpha } from './theme';
+import { IconAdd, IconDelete, IconSplit } from './icons';
 
-const ROW_LABEL_W = 70;
+const ROW_LABEL_W = 64;
 const ROW_H = 78;
-
-const btn: CSSProperties = {
-  padding: '4px 9px',
-  fontSize: 12,
-  cursor: 'pointer',
-  borderRadius: 8,
-  border: '1px solid var(--os-border-strong, rgba(148, 163, 184, 0.28))',
-  background: 'var(--os-bg-chip, rgba(21, 28, 41, 0.9))',
-  color: 'var(--os-text-primary, #f1f5f9)',
-};
-
-const smallInput: CSSProperties = {
-  width: 56,
-  padding: '2px 5px',
-  fontSize: 11,
-  background: 'var(--os-bg-input, #0a0e17)',
-  color: 'var(--os-text-primary, #f1f5f9)',
-  border: '1px solid var(--os-border-strong, rgba(148, 163, 184, 0.28))',
-  borderRadius: 5,
-  outline: 'none',
-};
 
 interface ClipDrag {
   kind: 'move' | 'start' | 'end';
@@ -54,9 +35,9 @@ interface ClipDrag {
   snap: (tick: number) => number;
 }
 
-/** 用资产峰值包络绘制片段的裁剪窗口波形（96 根对称柱，随片段宽度拉伸）。 */
-function Waveform({ asset, offsetSec, durationSec }: { asset: AudioAsset; offsetSec: number; durationSec: number }) {
-  const bars = 96;
+/** 用资产峰值包络按像素密度绘制波形（每 ~3px 一根柱），顶部留白给片段名。 */
+function Waveform({ asset, offsetSec, durationSec, color, widthPx }: { asset: AudioAsset; offsetSec: number; durationSec: number; color: string; widthPx: number }) {
+  const bars = Math.max(32, Math.min(2400, Math.round(widthPx / 3)));
   const heights = useMemo(() => {
     const out: number[] = [];
     const peaks = asset.peaks;
@@ -74,18 +55,34 @@ function Waveform({ asset, offsetSec, durationSec }: { asset: AudioAsset; offset
       out.push(peak);
     }
     return out;
-  }, [asset, offsetSec, durationSec]);
+  }, [asset, offsetSec, durationSec, bars]);
   return (
-    <svg width="100%" height="100%" viewBox={`0 0 ${bars} 40`} preserveAspectRatio="none" style={{ display: 'block' }}>
+    <svg width="100%" height="100%" viewBox={`0 0 ${bars} 48`} preserveAspectRatio="none" style={{ display: 'block' }}>
       {heights.map((peak, i) => {
-        const h = Math.max(0.6, peak * 17);
-        return <rect key={i} x={i + 0.15} y={20 - h} width={0.7} height={h * 2} fill="rgba(186, 230, 253, 0.72)" />;
+        const h = Math.max(0.4, peak * 10.5);
+        return <rect key={i} x={i + 0.15} y={25 - h} width={0.7} height={h * 2} fill={color} />;
       })}
     </svg>
   );
 }
 
 export default function AudioTrackEditor({ studio }: { studio: Studio }) {
+  const theme = useEditorTheme();
+  const t = theme.tokens;
+  const btn: CSSProperties = {
+    height: 24,
+    padding: '0 8px',
+    fontSize: 11,
+    borderRadius: 4,
+  };
+  const smallInput: CSSProperties = {
+    width: 52,
+    height: 22,
+    minHeight: 22,
+    padding: '0 4px',
+    fontSize: 11,
+    borderRadius: 4,
+  };
   const { doc, view, activeTrackId } = studio;
   const px = view.pxPerTick;
   const ppq = doc.ticksPerBeat > 0 ? doc.ticksPerBeat : 480;
@@ -231,25 +228,45 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
   let beatTicks = ppq;
   while (beatTicks * px < 12) beatTicks *= 2;
   const beatPx = beatTicks * px;
+  const barTicks = beatTicks * 4;
+  const barPx = barTicks * px;
   const playheadX = secToTick(studio.playhead, doc.tempo, doc.ticksPerBeat) * px - view.scrollX;
+  const firstBar = Math.max(0, Math.floor(view.scrollX / barPx));
+  const barLabels = Array.from({ length: Math.ceil(2400 / Math.max(barPx, 1)) + 2 }, (_, i) => firstBar + i);
 
   return (
-    <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--os-canvas, #12161c)' }}>
+    <div
+      style={{
+        flex: 1,
+        minWidth: 0,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        background: t.canvas,
+        color: t.text,
+        fontFamily: EDITOR_FONTS.sans,
+      }}
+    >
       {/* 工具条：导入 / 所选片段操作 / 提示 */}
       <div
+        className="os-toolbar"
         data-keep-selection
         style={{
           flexShrink: 0,
+          height: 32,
           display: 'flex',
           alignItems: 'center',
-          gap: 8,
-          flexWrap: 'wrap',
-          padding: '7px 10px',
-          borderBottom: '1px solid var(--os-border-subtle, rgba(148, 163, 184, 0.16))',
+          gap: 6,
+          flexWrap: 'nowrap',
+          overflow: 'hidden',
+          padding: '0 8px',
+          background: t.panel,
+          borderBottom: `1px solid ${t.borderSubtle}`,
         }}
       >
-        <button type="button" style={btn} disabled={busy} onClick={() => fileRef.current?.click()}>
-          {busy ? '解码中…' : '＋ 导入音频'}
+        <button type="button" className="os-btn" style={btn} disabled={busy} onClick={() => fileRef.current?.click()}>
+          <IconAdd size={12} />
+          {busy ? '解码中…' : '导入音频'}
         </button>
         <input
           ref={fileRef}
@@ -264,13 +281,14 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
         />
         {selectedClip && selectedTrack && (
           <>
-            <span style={{ fontSize: 11, color: 'var(--os-text-secondary, #94a3b8)', maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span style={{ fontSize: 11, color: t.text, maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 1 }}>
               {selectedClip.name ?? selectedClip.assetId}
             </span>
-            <label style={{ fontSize: 11, color: 'var(--os-text-secondary, #94a3b8)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <label style={{ fontSize: 11, color: t.textSecondary, display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
               增益
               <input
                 key={`${selectedClip.id}:${selectedClip.gain ?? 1}`}
+                className="os-input"
                 type="number"
                 min={0}
                 max={4}
@@ -290,6 +308,7 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
             </label>
             <button
               type="button"
+              className="os-btn"
               style={btn}
               title="在播放头位置拆分所选片段（拆分点须严格在片段内部）"
               onClick={() => {
@@ -297,42 +316,82 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                 studio.splitAudioClip(selectedTrack.id, selectedClip.id, at);
               }}
             >
+              <IconSplit size={12} />
               在播放头拆分
             </button>
             <button
               type="button"
+              className="os-btn"
               style={btn}
               onClick={() => {
                 studio.removeAudioClip(selectedTrack.id, selectedClip.id);
                 setSelected(null);
               }}
             >
+              <IconDelete size={12} />
               删除片段
             </button>
           </>
         )}
-        <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--os-text-muted, #64748b)' }}>
+        <span className="os-audio-hint" style={{ marginLeft: 'auto', fontSize: 11, color: t.textSecondary, whiteSpace: 'nowrap', flexShrink: 0 }}>
           拖动片段移动 · 拖左右边缘裁剪 · 双击拆分
         </span>
+      </div>
+
+      {/* 时间标尺：与钢琴窗标尺同高风格，点击定位播放头 */}
+      <div style={{ display: 'flex', height: 24, flexShrink: 0, background: t.panel, borderBottom: `1px solid ${t.borderSubtle}` }}>
+        <div style={{ width: ROW_LABEL_W, flexShrink: 0, borderRight: `1px solid ${t.borderSubtle}`, background: t.panel }} />
+        <div
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const tick = Math.max(0, Math.round(((e.clientX - rect.left + view.scrollX) / px) / 10) * 10);
+            studio.seek(tickToSec(tick, doc.tempo, doc.ticksPerBeat));
+          }}
+          style={{
+            position: 'relative',
+            flex: 1,
+            minWidth: 0,
+            overflow: 'hidden',
+            cursor: 'text',
+            backgroundImage: `linear-gradient(to right, ${t.gridBar} 1px, transparent 1px), linear-gradient(to right, ${t.gridBeat} 1px, transparent 1px)`,
+            backgroundSize: `${barPx}px 100%, ${beatPx}px 100%`,
+            backgroundPositionX: `${-view.scrollX}px`,
+          }}
+        >
+          {barLabels.map((bar) => {
+            const left = bar * barPx - view.scrollX;
+            if (left < -40 || left > 6000) return null;
+            return (
+              <span key={bar} style={{ position: 'absolute', left: left + 5, top: 4, fontSize: 10, fontFamily: EDITOR_FONTS.mono, color: t.rulerBeatScale, pointerEvents: 'none' }}>
+                {bar + 1}
+              </span>
+            );
+          })}
+          {playheadX >= 0 && (
+            <div style={{ position: 'absolute', top: 0, bottom: 0, left: playheadX, width: 1, background: t.playhead, pointerEvents: 'none' }} />
+          )}
+        </div>
       </div>
 
       {/* 轨道行：所有音频轨同时显示，活动轨可编辑 */}
       <div ref={scrollRef} style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', position: 'relative' }}>
         {audioTracks.length === 0 && (
-          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', fontSize: 12, color: 'var(--os-text-muted, #64748b)', pointerEvents: 'none', padding: 16, textAlign: 'center' }}>
-            还没有音频轨：点击「＋ 导入音频」会自动创建一条，或在轨道栏点「＋ 音频轨」
+          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', fontSize: 12, color: t.textSecondary, pointerEvents: 'none', padding: 16, textAlign: 'center' }}>
+            还没有音频轨：点击「导入音频」会自动创建一条，或在轨道栏点「＋ 音频」
           </div>
         )}
         {audioTracks.map((track) => {
           const active = track.id === activeTrackId;
+          const trackIndex = Math.max(0, doc.tracks.findIndex((item) => item.id === track.id));
+          const trackColor = baseColorOf(theme, trackIndex);
           return (
             <div
               key={track.id}
               style={{
                 display: 'flex',
                 height: ROW_H,
-                borderBottom: '1px solid var(--os-border-subtle, rgba(148, 163, 184, 0.12))',
-                background: active ? 'rgba(34, 211, 238, 0.04)' : 'transparent',
+                borderBottom: `1px solid ${t.borderSubtle}`,
+                background: active ? withAlpha(trackColor, 0.07) : t.canvas,
               }}
             >
               <button
@@ -343,21 +402,23 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                   width: ROW_LABEL_W,
                   flexShrink: 0,
                   border: 'none',
-                  borderRight: '1px solid var(--os-border-subtle, rgba(148, 163, 184, 0.16))',
-                  background: active ? 'rgba(34, 211, 238, 0.1)' : 'rgba(148, 163, 184, 0.05)',
-                  color: active ? 'var(--os-tone-cyan-soft, #a5f3fc)' : 'var(--os-text-secondary, #94a3b8)',
+                  borderRight: `1px solid ${t.borderSubtle}`,
+                  boxShadow: active ? `inset 3px 0 0 ${trackColor}` : 'none',
+                  background: active ? t.toolButtonChecked : t.panel,
+                  color: active ? t.textEmphasis : t.textSecondary,
                   cursor: 'pointer',
                   padding: '6px 6px',
                   textAlign: 'left',
                   display: 'flex',
                   flexDirection: 'column',
                   justifyContent: 'center',
-                  gap: 2,
+                  gap: 3,
                   overflow: 'hidden',
+                  fontFamily: EDITOR_FONTS.sans,
                 }}
               >
-                <span style={{ fontSize: 10, opacity: 0.65, letterSpacing: 1 }}>音频</span>
-                <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{track.name}</span>
+                <span style={{ fontSize: 10, color: t.textSecondary }}>音频</span>
+                <span style={{ fontSize: 11, color: active ? t.textEmphasis : t.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{track.name}</span>
               </button>
               <div
                 onClick={() => {
@@ -370,8 +431,8 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                     position: 'absolute',
                     inset: 0,
                     pointerEvents: 'none',
-                    backgroundImage: 'linear-gradient(to right, rgba(148, 163, 184, 0.10) 1px, transparent 1px)',
-                    backgroundSize: `${beatPx}px 100%`,
+                    backgroundImage: `linear-gradient(to right, ${t.gridBar} 1px, transparent 1px), linear-gradient(to right, ${t.gridBeat} 1px, transparent 1px)`,
+                    backgroundSize: `${barPx}px 100%, ${beatPx}px 100%`,
                     backgroundPositionX: `${-view.scrollX}px`,
                   }}
                 />
@@ -400,18 +461,18 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                         bottom: 8,
                         left: x,
                         width: w,
-                        borderRadius: 6,
+                        borderRadius: 4,
                         overflow: 'hidden',
-                        background: active ? 'rgba(14, 116, 144, 0.28)' : 'rgba(71, 85, 105, 0.22)',
-                        border: `1px solid ${isSelected ? 'var(--os-tone-cyan, #67e8f9)' : active ? 'rgba(34, 211, 238, 0.55)' : 'rgba(148, 163, 184, 0.32)'}`,
-                        boxShadow: isSelected ? '0 0 0 1px rgba(34, 211, 238, 0.45)' : 'none',
+                        background: withAlpha(trackColor, active ? 0.32 : 0.14),
+                        border: `1px solid ${isSelected ? t.accent : active ? withAlpha(trackColor, 0.85) : t.clipMutedLine}`,
+                        boxShadow: isSelected ? `0 0 0 1px ${withAlpha(trackColor, 0.5)}` : 'none',
                         cursor: active ? 'grab' : 'default',
                         pointerEvents: active ? 'auto' : 'none',
                         userSelect: 'none',
                         touchAction: 'none',
                       }}
                     >
-                      {asset ? <Waveform asset={asset} offsetSec={clip.offsetSec} durationSec={clip.durationSec} /> : null}
+                      {asset ? <Waveform asset={asset} offsetSec={clip.offsetSec} durationSec={clip.durationSec} color={withAlpha(trackColor, 0.78)} widthPx={w} /> : null}
                       <span
                         style={{
                           position: 'absolute',
@@ -419,12 +480,12 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                           top: 2,
                           right: 5,
                           fontSize: 10,
-                          color: asset ? '#e0f2fe' : '#fca5a5',
+                          color: asset ? t.textEmphasis : t.noteError,
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
                           pointerEvents: 'none',
-                          textShadow: '0 1px 2px rgba(0, 0, 0, 0.7)',
+                          textShadow: theme.mode === 'dark' ? '0 1px 2px rgba(0, 0, 0, 0.7)' : 'none',
                         }}
                       >
                         {clip.name ?? asset?.name ?? `缺少素材 ${clip.assetId}`}
@@ -436,8 +497,8 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                             left: 5,
                             bottom: 2,
                             fontSize: 9,
-                            color: 'rgba(186, 230, 253, 0.8)',
-                            fontFamily: 'ui-monospace, monospace',
+                            color: t.textSecondary,
+                            fontFamily: EDITOR_FONTS.mono,
                             pointerEvents: 'none',
                           }}
                         >
@@ -456,7 +517,7 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                               bottom: 0,
                               width: 6,
                               cursor: 'ew-resize',
-                              background: 'linear-gradient(to right, rgba(103, 232, 249, 0.55), transparent)',
+                              background: `linear-gradient(to right, ${withAlpha(trackColor, 0.7)}, transparent)`,
                             }}
                           />
                           <div
@@ -469,7 +530,7 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                               bottom: 0,
                               width: 6,
                               cursor: 'ew-resize',
-                              background: 'linear-gradient(to left, rgba(103, 232, 249, 0.55), transparent)',
+                              background: `linear-gradient(to left, ${withAlpha(trackColor, 0.7)}, transparent)`,
                             }}
                           />
                         </>
@@ -478,7 +539,7 @@ export default function AudioTrackEditor({ studio }: { studio: Studio }) {
                   );
                 })}
                 {playheadX >= 0 && (
-                  <div style={{ position: 'absolute', top: 0, bottom: 0, left: playheadX, width: 1.5, background: '#22d3ee', opacity: 0.85, pointerEvents: 'none' }} />
+                  <div style={{ position: 'absolute', top: 0, bottom: 0, left: playheadX, width: 1, background: t.playhead, pointerEvents: 'none' }} />
                 )}
               </div>
             </div>

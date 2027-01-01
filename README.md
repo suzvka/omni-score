@@ -79,6 +79,7 @@ interface PhonemeUserLayer {
 - `buildSegmentPayload` 产出纯契约载荷（`syllables` / `members` / `unknown` / `effective` / `headPadSeconds` / `tailPadSeconds` / `curves`），不含任何合成协议字段；UI 派生视图 `groups` / `blocks` 由 `groupViews` / `phonemeBlocks` 单独计算（React 层挂在 `SegmentView` 上），不参与默认指纹。
 - 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：宿主组装逐音素 state 时调用 `buildPhrasePhonemeLayout(segment.notes, payload)`，内部按 DS 词（韵母开词、声母随前词）分组，使头 SP 词收首声母、韵母精确落在主音符拍点，且逐词音素时长之和等于该词音符预算。钢琴窗默认音素条 `phrasePhonemeBlocks`（及编辑器 `views[].blocks`/`boundaries` 同源函数 `phrasePhonemeLane`）与渲染端 `layout.phonemeDurations` 严格同源（未垫音素块 1:1 对应 `payload.syllables`）：无用户偏移时走 DS 词基线（首声母 `startSec < 0` 在音符起点前、韵母起点对齐音符拍点）；有用户偏移时直接在扁平时间线上叠加，非休止相邻边界（含声母｜韵母、跨音节与休止两侧边界）全部可自由拖动。边界拖拽由 `planPhraseBoundaryOffset` 换算为用户层偏移（`'0'..` / `'next'` / `'head'`），松手落点与预览一致且只转移相邻两音素时长、不动其余块，总时长严格守恒。要让拍点前声母真正被播出来，宿主渲染返回波形应保留头边距（裁尾边距即可），并在 `SegmentRenderResult` 返回 `offsetSec: -headPadSeconds`（缺省 `0` 向后兼容已裁好段体的宿主），编辑器排程与导出会按 `startSec + offsetSec` 落位；时长预测结果用 `trimEdgePhonemes` 去掉每侧一个边距 SP。
 - 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
+- 音符吸附：不再提供固定档位下拉，只保留自动吸附开关（工具栏“吸附”按钮或快捷键 `Q`）。开启时（`view.snapEnabled = true`）吸附分母 `view.snap` 由 `autoSnapDivision(pxPerTick, ticksPerBeat)` 随缩放自动维护：取屏幕上间距不小于 `AUTO_SNAP_MIN_PX`（12px）的最细时值网格，网格细分线阈值同步为 12px，所见网格即吸附步长；关闭时 `view.snap = 0`（自由移动）。`cycleSnap()` 保留原名但语义改为开关切换。
 
 ### 结构化音节与三层音素时长
 
@@ -212,9 +213,16 @@ export default function Page() {
 - `renderConfig`：宿主自有渲染配置，原样透传给 `backend` 并参与默认指纹。
 - `renderSettingsSlot`：工具栏抽屉“渲染”分组的宿主自定义设置（声库/音色/步数等）。
 - `curvePresets`：宿主预置参数曲线描述（`id` / `label` / `min` / `max` / `value` / `color`），用于曲线 lane 的值域、默认值与快捷添加。
+- `pianoOverlays`：钢琴窗叠加层（`PianoOverlaySpec[]`），层不接收事件且自动裁剪到网格区。要把音高曲线叠加到音符区域，推荐宿主用默认配置传一条 `slot: 'under-notes'` 的 overlay 放到音符层之下（用 `ctx.xOf` / `ctx.yOf(midi) + ctx.rowHeight / 2` 换算折线）；`slot: 'over-notes'` 适合需要压在音符上方的实时草稿/手柄等。同时把音高数据独立于 `track.curves.curves` 存放（或不给 `'pitch'` 配 `curvePresets`），底部 CurveLane 就只会显示其他参数曲线。playground 的 `PitchOverlayLine` 即此用法示例。
 - `restSplitSeconds`：断段休止阈值（秒），缺省 `0.2`。
 - `storagePrefix`：本地偏好键前缀（预渲染开关），缺省 `omni-score`。
 - `hostError`：宿主侧错误提示（与编辑器错误一起浮层显示）。
+
+### 全局预览区
+
+- `ScoreEditor` 在人声轨视图下始终显示 `PianoOverview`；内容按全曲范围固定缩略，并显示播放头。
+- 交互为纯横向导航：拖动视口框平移、拖动左右边缘缩放时间轴、点击框外定位；不改变纵向滚动或行高。滚轮横向平移，`Ctrl/⌘ + 滚轮` 以指针位置为锚点缩放。
+- 独立渲染 `<PianoOverview studio={studio} />` 时左侧留白默认为 0；如需与 `PianoRoll` 的 64px 键盘列对齐，可传 `gutterWidth={64}`。
 
 ## 主题
 

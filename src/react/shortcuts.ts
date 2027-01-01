@@ -47,7 +47,7 @@ export const CANVAS_SHORTCUTS = [
   { id: 'view.zoomReset', hotkey: 'Mod+0', group: '视图', description: '缩放复位' },
 
   { id: 'tool.cycle', hotkey: 'T', group: '工具', description: '切换工具', requireReset: true },
-  { id: 'tool.cycleSnap', hotkey: 'Q', group: '工具', description: '切换吸附', requireReset: true },
+  { id: 'tool.cycleSnap', hotkey: 'Q', group: '工具', description: '开关自动吸附', requireReset: true },
 ] as const satisfies readonly CanvasShortcutSpec[];
 
 export type CanvasShortcutId = (typeof CANVAS_SHORTCUTS)[number]['id'];

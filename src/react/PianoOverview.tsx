@@ -1,33 +1,46 @@
 'use client';
 
-/**
- * 全局预览区（钢琴窗 minimap）：内容按固定映射铺满条宽（横向全曲 tick 轴适配，
- * 纵向取音符实际音高范围 ±3 边距适配条高，1 半音 = 1 预览行）——映射比例固定，
- * 不随画布缩放重排；画布缩放只改变视口框：浅色半透明框 = 当前视口，
- * 宽/高 = 可见内容范围（tick/midi）在固定映射下的投影，水平缩小则框扩展、放大则收窄。
- * 交互：点击/拖动 = 视口定位（即时跟手不走动画）；滚轮 = 平移视口（Shift 纵移）；
- * Ctrl/⌘+滚轮 = 时间缩放、Alt+滚轮 = 行高缩放，锚点取指针下内容并 clamp 在画布可视区内。
- */
+/** 全局预览区：全曲固定缩略映射；AU 式横向视口框支持框内平移、左右边缘缩放和框外定位。 */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Studio } from './use-score-editor';
+import { secToTick } from '../core/timeline';
+import { useEditorTheme, baseColorOf, notePaletteOf, activeTrackColorIndex } from './theme';
+import {
+  centerOverviewScrollX,
+  overviewSpanTick,
+  panOverviewScrollX,
+  projectOverviewFrame,
+  resizeOverviewEdge,
+} from './overview-math';
 
-const PAD_X = 8;
-const PAD_V = 6;
-const HEIGHT = 56;
+const HEIGHT = 48;
+const PAD_V = 5;
+const EDGE_HIT_PX = 7;
 
-export default function PianoOverview({ studio }: { studio: Studio }) {
+export interface PianoOverviewProps {
+  studio: Studio;
+  gutterWidth?: number;
+}
+
+type DragState =
+  | { kind: 'pan'; startClientX: number; startScrollX: number; pxPerTick: number }
+  | { kind: 'left' | 'right'; anchorTick: number };
+
+type HitMode = 'pan' | 'left' | 'right' | 'outside';
+
+export default function PianoOverview({ studio, gutterWidth = 0 }: PianoOverviewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const draggingRef = useRef(false);
+  const dragRef = useRef<DragState | null>(null);
   const [width, setWidth] = useState(800);
+  const theme = useEditorTheme();
+  const tokens = theme.tokens;
+  const trackIdx = activeTrackColorIndex(theme, studio.activeTrackId, studio.doc.tracks);
+  const baseColor = baseColorOf(theme, trackIdx);
+  const notePalette = useMemo(() => notePaletteOf(theme, trackIdx), [theme, trackIdx]);
   const { view, notes } = studio;
-  const { gridW, gridH } = studio.rollViewport;
+  const { gridW } = studio.rollViewport;
   const px = view.pxPerTick;
-  const rowH = view.rowHeight;
-
-  const spanTick = useMemo(
-    () => notes.reduce((max, n) => Math.max(max, n.start + n.length), 0),
-    [notes],
-  );
+  const spanTick = useMemo(() => overviewSpanTick(notes), [notes]);
   const range = useMemo(() => {
     if (notes.length === 0) return { lo: 60, hi: 76 };
     let lo = 127;
@@ -39,135 +52,230 @@ export default function PianoOverview({ studio }: { studio: Studio }) {
     return { lo: Math.max(0, lo - 3), hi: Math.min(127, hi + 3) };
   }, [notes]);
 
+  const innerW = Math.max(1, width);
+  const ratio = innerW / spanTick;
   const contentH = HEIGHT - PAD_V * 2;
   const step = contentH / (range.hi - range.lo + 1);
-  const innerW = Math.max(320, width - PAD_X * 2);
-  const r = spanTick > 0 ? innerW / spanTick : 1;
-  const maxX = Math.max(0, spanTick * px - gridW);
-  const maxY = Math.max(0, 128 * rowH - gridH);
-  const midiTop = 127 - view.scrollY / rowH;
-  const midiBottom = 127 - (view.scrollY + gridH) / rowH;
+  const frame = projectOverviewFrame(view.scrollX, px, gridW, spanTick, innerW);
+  const playheadTick = secToTick(studio.playhead, studio.doc.tempo, studio.doc.ticksPerBeat);
+  const playheadX = playheadTick * ratio;
 
-  const locate = (clientX: number, clientY: number): void => {
-    const host = hostRef.current;
-    if (!host) return;
-    const rect = host.getBoundingClientRect();
-    const tick = (clientX - rect.left - PAD_X) / r;
-    const scrollX = Math.min(maxX, Math.max(0, tick * px - gridW / 2));
-    const midi = range.hi - (clientY - rect.top - PAD_V) / step;
-    const scrollY = Math.min(maxY, Math.max(0, (127 - midi) * rowH - gridH / 2));
-    studio.setView((prev) => ({ ...prev, scrollX, scrollY }));
+  const hitMode = (localX: number): HitMode => {
+    if (Math.abs(localX - frame.left) <= EDGE_HIT_PX) return 'left';
+    if (Math.abs(localX - (frame.left + frame.width)) <= EDGE_HIT_PX) return 'right';
+    if (localX > frame.left && localX < frame.left + frame.width) return 'pan';
+    return 'outside';
+  };
+
+  const cursorFor = (mode: HitMode): string => {
+    if (mode === 'left' || mode === 'right') return 'ew-resize';
+    if (mode === 'pan') return 'grab';
+    return 'default';
+  };
+
+  const applyPan = (drag: Extract<DragState, { kind: 'pan' }>, clientX: number): void => {
+    const scrollX = panOverviewScrollX(drag.startScrollX, clientX - drag.startClientX, ratio, drag.pxPerTick, gridW, spanTick);
+    studio.setView((prev) => ({ ...prev, scrollX }));
+  };
+
+  const applyResize = (kind: 'left' | 'right', anchorTick: number, localX: number): void => {
+    const patch = resizeOverviewEdge(kind, localX / ratio, anchorTick, gridW, spanTick);
+    studio.setView((prev) => ({ ...prev, ...patch }));
   };
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return undefined;
-    const sync = (): void => setWidth(Math.max(320, host.clientWidth));
+    const sync = (): void => setWidth(Math.max(1, host.clientWidth));
     sync();
     const observer = new ResizeObserver(sync);
     observer.observe(host);
     return () => observer.disconnect();
   }, []);
 
-  // React 合成 wheel 是 passive 的，preventDefault 必须走原生非 passive 监听
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return undefined;
     const onWheel = (e: WheelEvent): void => {
       e.preventDefault();
-      const rect = host.getBoundingClientRect();
       if (e.ctrlKey || e.metaKey) {
-        const tick = (e.clientX - rect.left - PAD_X) / r;
+        const rect = host.getBoundingClientRect();
+        const tick = (e.clientX - rect.left) / ratio;
         const offsetLeft = Math.min(gridW, Math.max(0, tick * px - view.scrollX));
         studio.zoomTime(Math.exp(-e.deltaY * 0.0016), Math.max(0, tick), offsetLeft);
         return;
       }
-      if (e.altKey) {
-        const midiAt = range.hi - (e.clientY - rect.top - PAD_V) / step;
-        const offsetTop = Math.min(gridH, Math.max(0, (127 - midiAt) * rowH - view.scrollY));
-        studio.zoomRows(Math.exp(-e.deltaY * 0.0016), midiAt, offsetTop);
-        return;
-      }
-      if (e.shiftKey) studio.scrollBy(0, e.deltaY);
-      else studio.scrollBy(e.deltaY, 0);
+      studio.scrollBy(e.deltaX !== 0 ? e.deltaX : e.deltaY, 0);
     };
     host.addEventListener('wheel', onWheel, { passive: false });
     return () => host.removeEventListener('wheel', onWheel);
   });
 
+  const finishDrag = (target: HTMLDivElement, pointerId: number): void => {
+    dragRef.current = null;
+    if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+  };
+
   return (
     <div
-      ref={hostRef}
       data-keep-selection
-      title="全局预览区：点击/拖动移动视口，滚轮平移，Ctrl+滚轮缩放时间轴，Alt+滚轮缩放行高"
+      data-overview-root
+      data-scroll-x={view.scrollX}
+      data-scroll-y={view.scrollY}
+      data-px-per-tick={px}
+      data-grid-w={gridW}
       style={{
-        position: 'relative',
         height: HEIGHT,
-        marginTop: 12,
-        background: 'var(--os-canvas, #12161c)',
-        border: '1px solid var(--os-border-strong, rgba(148, 163, 184, 0.28))',
-        borderRadius: 12,
+        display: 'flex',
+        flex: '0 0 auto',
+        background: tokens.sunken,
+        borderTop: `1px solid ${tokens.borderSubtle}`,
+        borderBottom: `1px solid ${tokens.borderSubtle}`,
+        boxSizing: 'border-box',
         overflow: 'hidden',
-        cursor: 'crosshair',
-        touchAction: 'none',
-      }}
-      onPointerDown={(e) => {
-        e.preventDefault();
-        studio.stopViewAnim();
-        draggingRef.current = true;
-        e.currentTarget.setPointerCapture(e.pointerId);
-        locate(e.clientX, e.clientY);
-      }}
-      onPointerMove={(e) => {
-        if (draggingRef.current) locate(e.clientX, e.clientY);
-      }}
-      onPointerUp={(e) => {
-        draggingRef.current = false;
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      }}
-      onPointerCancel={(e) => {
-        draggingRef.current = false;
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
+        userSelect: 'none',
       }}
     >
-      {notes.map((n) => {
-        const left = PAD_X + n.start * r;
-        const w = Math.max(2, n.length * r);
-        if (left + w < PAD_X || left > width) return null;
-        const dropped = studio.dropped.has(n.id);
-        return (
+      {gutterWidth > 0 && (
+        <div
+          aria-hidden="true"
+          style={{
+            width: gutterWidth,
+            flex: `0 0 ${gutterWidth}px`,
+            background: tokens.panel,
+            borderRight: `1px solid ${tokens.borderSubtle}`,
+            boxSizing: 'border-box',
+          }}
+        />
+      )}
+      <div
+        ref={hostRef}
+        title="全局预览：框内拖动平移，拖动左右边缘缩放，点击框外定位；Ctrl/⌘+滚轮缩放"
+        style={{
+          position: 'relative',
+          flex: 1,
+          minWidth: 0,
+          height: '100%',
+          overflow: 'hidden',
+          touchAction: 'none',
+          cursor: dragRef.current?.kind === 'pan' ? 'grabbing' : undefined,
+        }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          const host = e.currentTarget;
+          const localX = e.clientX - host.getBoundingClientRect().left;
+          const mode = hitMode(localX);
+          e.preventDefault();
+          studio.stopViewAnim();
+          host.setPointerCapture(e.pointerId);
+
+          if (mode === 'left' || mode === 'right') {
+            dragRef.current = {
+              kind: mode,
+              anchorTick: mode === 'left' ? (view.scrollX + gridW) / px : view.scrollX / px,
+            };
+            host.style.cursor = 'ew-resize';
+            return;
+          }
+
+          if (mode === 'outside') {
+            const scrollX = centerOverviewScrollX(localX / ratio, px, gridW, spanTick);
+            studio.setView((prev) => ({ ...prev, scrollX }));
+            dragRef.current = { kind: 'pan', startClientX: e.clientX, startScrollX: scrollX, pxPerTick: px };
+          } else {
+            dragRef.current = { kind: 'pan', startClientX: e.clientX, startScrollX: view.scrollX, pxPerTick: px };
+          }
+          host.style.cursor = 'grabbing';
+        }}
+        onPointerMove={(e) => {
+          const localX = e.clientX - e.currentTarget.getBoundingClientRect().left;
+          const drag = dragRef.current;
+          if (!drag) {
+            e.currentTarget.style.cursor = cursorFor(hitMode(localX));
+            return;
+          }
+          if (drag.kind === 'pan') applyPan(drag, e.clientX);
+          else applyResize(drag.kind, drag.anchorTick, localX);
+        }}
+        onPointerUp={(e) => {
+          const localX = e.clientX - e.currentTarget.getBoundingClientRect().left;
+          finishDrag(e.currentTarget, e.pointerId);
+          e.currentTarget.style.cursor = cursorFor(hitMode(localX));
+        }}
+        onPointerCancel={(e) => {
+          finishDrag(e.currentTarget, e.pointerId);
+          e.currentTarget.style.cursor = 'default';
+        }}
+      >
+        {notes.map((n) => {
+          const left = n.start * ratio;
+          const w = Math.max(1, n.length * ratio);
+          if (left + w < 0 || left > innerW) return null;
+          const dropped = studio.dropped.has(n.id);
+          return (
+            <div
+              key={n.id}
+              style={{
+                position: 'absolute',
+                left,
+                top: PAD_V + (range.hi - n.midi) * step,
+                width: w,
+                height: Math.max(1.5, step - 0.5),
+                borderRadius: 1,
+                background: dropped ? tokens.clipMutedFill : studio.selection.has(n.id) ? (notePalette.selectedFill || tokens.accent) : baseColor,
+                opacity: dropped ? 0.5 : 0.9,
+              }}
+            />
+          );
+        })}
+
+        <div
+          data-overview-frame
+          style={{
+            position: 'absolute',
+            left: frame.left,
+            top: PAD_V - 2,
+            width: frame.width,
+            height: contentH + 4,
+            boxSizing: 'border-box',
+            border: `1px solid ${tokens.selectionBorder}`,
+            background: tokens.selectionFill,
+            borderRadius: 2,
+            pointerEvents: 'none',
+            zIndex: 2,
+          }}
+        >
+          <div style={{ position: 'absolute', left: 3, top: '28%', bottom: '28%', width: 2, background: tokens.accentMuted }} />
+          <div style={{ position: 'absolute', right: 3, top: '28%', bottom: '28%', width: 2, background: tokens.accentMuted }} />
+        </div>
+
+        <div
+          data-overview-playhead
+          style={{
+            position: 'absolute',
+            left: playheadX - 0.5,
+            top: 0,
+            bottom: 0,
+            width: 1,
+            background: tokens.playhead,
+            pointerEvents: 'none',
+            zIndex: 3,
+          }}
+        >
           <div
-            key={n.id}
             style={{
               position: 'absolute',
-              left,
-              top: PAD_V + (range.hi - n.midi) * step,
-              width: w,
-              height: Math.max(2, step - 1),
-              borderRadius: 1,
-              background: dropped ? '#39414c' : studio.selection.has(n.id) ? '#4da3ff' : '#2f7fe0',
-              opacity: dropped ? 0.5 : 0.9,
+              left: -3.5,
+              top: 0,
+              width: 0,
+              height: 0,
+              borderLeft: '4px solid transparent',
+              borderRight: '4px solid transparent',
+              borderTop: `6px solid ${tokens.playhead}`,
             }}
           />
-        );
-      })}
-      <div
-        style={{
-          position: 'absolute',
-          left: PAD_X + (view.scrollX / px) * r,
-          top: PAD_V + (range.hi - midiTop) * step,
-          width: (gridW / px) * r,
-          height: Math.max(6, (midiTop - midiBottom) * step),
-          border: '1px solid rgba(255,255,255,0.45)',
-          background: 'rgba(255,255,255,0.12)',
-          borderRadius: 3,
-          pointerEvents: 'none',
-        }}
-      />
+        </div>
+      </div>
     </div>
   );
 }

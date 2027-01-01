@@ -9,6 +9,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import type { PhonemeAutomationLayer, PhonemeUserLayer, Segment, StudioDoc, SyllableSpec } from '../core/types';
 import type { SegmentPayload, SyllableResolver } from '../core/segment';
 import type { Studio } from './use-score-editor';
+import type { EditorThemeMode } from './theme';
 
 /** 画布叠加层渲染上下文：宿主用共享坐标换算出自己的曲线位置。 */
 export interface PianoOverlayContext {
@@ -175,6 +176,8 @@ export interface ScoreEditorProps extends UseScoreEditorOptions {
   /** 宿主侧错误提示（例如目录加载失败）：与编辑器自身错误一起显示在画布浮层。 */
   hostError?: string | null;
   className?: string;
+  /** 编辑器视觉主题（默认 'dark'，对齐参考编辑器的深色/浅色外观）。 */
+  theme?: EditorThemeMode;
   /** 根容器内联样式（宿主可用它覆盖 --os-* 主题变量）。 */
   style?: CSSProperties;
 }

@@ -7,11 +7,24 @@
 export { default as ScoreEditor } from './ScoreEditor';
 export { default as PianoRoll } from './PianoRoll';
 export { default as PianoOverview } from './PianoOverview';
+export type { PianoOverviewProps } from './PianoOverview';
 export { default as TrackBar } from './TrackBar';
 export { default as CurveLane } from './CurveLane';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
 export { useScoreEditor } from './use-score-editor';
+export { autoSnapDivision, AUTO_SNAP_MIN_PX } from './snap-grid';
 export { NOTE_RESIZE_ZONE_PX, canStartNoteResize } from './types';
+export {
+  DARK_THEME,
+  LIGHT_THEME,
+  THEMES,
+  EditorThemeProvider,
+  useEditorTheme,
+  baseColorOf,
+  notePaletteOf,
+  phonemePaletteOf,
+} from './theme';
+export type { EditorTheme, EditorThemeMode, ThemeTokens } from './theme';
 export { RenderQueue, orderByPlayback, planConcurrency } from './render-queue';
 export { StudioPlayer, getStudioPlayer, encodeWav, downloadBlob, stamp } from './audio-engine';
 export {

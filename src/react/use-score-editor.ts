@@ -10,7 +10,8 @@
  * ③ 播放：段按整轴绝对秒排进 AudioContext，播放头由 ctx.currentTime 推导，
  *    只渲染选区内的段也不影响音画对齐（未就绪的段就是静音空洞）。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from 'react';
+import { autoSnapDivision } from './snap-grid';
 import {
   addNotes,
   deleteNotes,
@@ -111,8 +112,10 @@ export interface ViewState {
   rowHeight: number;
   scrollX: number;
   scrollY: number;
-  /** 吸附分母（每拍 1/分母），0 = 关闭吸附。 */
+  /** 当前生效的吸附分母（每拍分母），0 = 吸附关闭；开启时由自动吸附按缩放维护。 */
   snap: number;
+  /** 自动吸附开关：开启后吸附步长自动匹配当前缩放下显示的最小音符时值。 */
+  snapEnabled: boolean;
   tool: Tool;
 }
 
@@ -152,7 +155,6 @@ interface RenderTask extends QueueItem {
 }
 
 const MAX_TICK = 1 << 26;
-const SNAPS = [0, 1, 2, 4, 8, 16, 32];
 /** 编辑后空闲多久开始预渲染（ms）：太短会被连续编辑反复打断，太长等于没预热。 */
 const PREWARM_DEBOUNCE_MS = 1000;
 /** 播放中同步播放头给队列的节流间隔（ms）：并发档位按剩余时间重算，不必逐帧。 */
@@ -273,7 +275,13 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   const [future, setFuture] = useState<StudioDoc[]>([]);
   const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [view, setViewBase] = useState<ViewState>({
-    pxPerTick: DEFAULT_PX_PER_TICK, rowHeight: 16, scrollX: 0, scrollY: (127 - 76) * 16, snap: 4, tool: 'draw',
+    pxPerTick: DEFAULT_PX_PER_TICK,
+    rowHeight: 16,
+    scrollX: 0,
+    scrollY: (127 - 76) * 16,
+    snap: autoSnapDivision(DEFAULT_PX_PER_TICK, doc.ticksPerBeat),
+    snapEnabled: true,
+    tool: 'draw',
   });
   const [editing, setEditing] = useState<{ id: string; field: 'lyric' | 'pinyin' } | null>(null);
   /** PianoRoll 回报的网格区尺寸（px），供 zoom 做视口中心锚定；动画器经 ref 读实时值，state 供渲染消费者（预览区）订阅。 */
@@ -341,13 +349,18 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
           anim.scrollY.target = Math.max(0, Math.min(maxY, anim.scrollY.target));
           anim.scrollY.cur = settle ? anim.scrollY.target : approachView(anim.scrollY.cur, anim.scrollY.target, dt);
         }
-        setViewBase((prev) => ({
-          ...prev,
-          ...(anim.time ? { pxPerTick: anim.time.cur } : {}),
-          ...(anim.rows ? { rowHeight: anim.rows.cur } : {}),
-          ...(anim.scrollX ? { scrollX: Math.max(0, Math.min(maxX, anim.scrollX.cur)) } : anim.time ? { scrollX: zoomScrollX(anim.time, gridW) } : {}),
-          ...(anim.scrollY ? { scrollY: Math.max(0, Math.min(maxY, anim.scrollY.cur)) } : anim.rows ? { scrollY: zoomScrollY(anim.rows, gridH) } : {}),
-        }));
+        const ppqNow = docRef.current.ticksPerBeat;
+        setViewBase((prev) => {
+          const nextPx = anim.time ? anim.time.cur : prev.pxPerTick;
+          return {
+            ...prev,
+            ...(anim.time ? { pxPerTick: nextPx } : {}),
+            snap: prev.snapEnabled === false ? 0 : autoSnapDivision(nextPx, ppqNow),
+            ...(anim.rows ? { rowHeight: anim.rows.cur } : {}),
+            ...(anim.scrollX ? { scrollX: Math.max(0, Math.min(maxX, anim.scrollX.cur)) } : anim.time ? { scrollX: zoomScrollX(anim.time, gridW) } : {}),
+            ...(anim.scrollY ? { scrollY: Math.max(0, Math.min(maxY, anim.scrollY.cur)) } : anim.rows ? { scrollY: zoomScrollY(anim.rows, gridH) } : {}),
+          };
+        });
         if (
           (!anim.time || anim.time.cur === anim.time.target) &&
           (!anim.rows || anim.rows.cur === anim.rows.target) &&
@@ -1703,8 +1716,30 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     if (patch.scrollX || patch.scrollY) startViewAnim(patch);
   }, [startViewAnim]);
 
+  /** 自动吸附开关（Q / 工具栏按钮）：关闭时 view.snap 置 0，重新开启时按当前缩放恢复自动步长。 */
   const cycleSnap = useCallback((): void => {
-    setViewBase((prev) => ({ ...prev, snap: SNAPS[(SNAPS.indexOf(prev.snap) + 1 + SNAPS.length) % SNAPS.length] }));
+    setViewBase((prev) => {
+      const snapEnabled = !(prev.snapEnabled ?? true);
+      return {
+        ...prev,
+        snapEnabled,
+        snap: snapEnabled ? autoSnapDivision(prev.pxPerTick, docRef.current.ticksPerBeat) : 0,
+      };
+    });
+  }, []);
+
+  /** 视图写入入口：开关切换或 pxPerTick 变化时同步维护生效的 view.snap。 */
+  const setView = useCallback((action: SetStateAction<ViewState>): void => {
+    setViewBase((prev) => {
+      const next = typeof action === 'function' ? action(prev) : action;
+      const prevEnabled = prev.snapEnabled ?? true;
+      const snapEnabled = next.snapEnabled ?? true;
+      if (snapEnabled !== prevEnabled || next.pxPerTick !== prev.pxPerTick) {
+        const snap = snapEnabled ? autoSnapDivision(next.pxPerTick, docRef.current.ticksPerBeat) : 0;
+        return next.snap === snap ? next : { ...next, snap };
+      }
+      return next;
+    });
   }, []);
 
   return {
@@ -1717,7 +1752,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     curves: activeCurves,
     audioClips,
     view,
-    setView: setViewBase,
+    setView,
     selection,
     setSelection,
     editing,

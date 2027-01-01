@@ -13,13 +13,15 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
 import type { KonvaEventObject } from 'konva/lib/Node';
 import Konva from 'konva';
-import { Circle, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
+import { Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import { HotkeysProvider, defineHotkey, useHotkey, useHotkeys } from '@tanstack/react-hotkeys';
 import type { Studio } from './use-score-editor';
+import { AUTO_SNAP_MIN_PX } from './snap-grid';
 import { NOTE_RESIZE_ZONE_PX, canStartNoteResize, type CanvasGestureHandler, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec } from './types';
 import type { PhonemeBlock } from '../core/segment';
 import { secToTick, tickToSec } from '../core/timeline';
 import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
+import { useEditorTheme, notePaletteOf, phonemePaletteOf, baseColorOf, activeTrackColorIndex, crisp, withAlpha, EDITOR_FONTS } from './theme';
 
 /** 视图动画：拖拽即时；非拖拽位移/出入场/编辑反馈走 Konva tween；缩放动画由 use-studio 的 rAF 逼近承载。 */
 const ANIM_MOVE = 0.12;
@@ -30,38 +32,15 @@ const FLASH_LIMIT = 20;
 const EASE_OUT = Konva.Easings.EaseOut;
 
 /** 左侧键位栏宽度 / 顶部标尺 / 段状态带 / 底部音素编辑 lane 的高度。 */
-const LEFT = 70;
-const RULER_H = 20;
-const SEG_H = 6;
+const LEFT = 64;
+const RULER_H = 32;
+const SEG_H = 4;
 const GRID_TOP = RULER_H + SEG_H;
-const LANE_H = 30;
+const LANE_H = 36;
 const HANDLE_ZONE = 5;
 const MAX_MIDI = 127;
 const RESIZE_ZONE = NOTE_RESIZE_ZONE_PX;
-const STATUS_FILL: Record<string, string> = {
-  idle: '#2c333d',
-  queued: '#3c6ea5',
-  rendering: '#d8a13a',
-  ready: '#2f9e6b',
-  failed: '#c4453f',
-};
 const BLACK_KEY = new Set([1, 3, 6, 8, 10]);
-/** 音素编辑 lane 调色板：深色画布上取更高对比的钢蓝/亮青组合；描边刻意提亮，保证边界可视性。 */
-const PHONEME_COLOR = {
-  voice: '#31618d',
-  voiceDragging: '#4b8cc4',
-  rest: '#20262e',
-  unknown: '#5c2f33',
-  border: '#8ca2bf',
-  borderRest: '#55637a',
-  borderUnknown: '#c96e63',
-  borderDragging: '#22d3ee',
-  text: '#d7e3f2',
-  textRest: '#7d8ca0',
-  textUnknown: '#f2aca4',
-  activeLine: '#22d3ee',
-  hoverLine: 'rgba(34, 211, 238, 0.85)',
-} as const;
 
 interface Geom {
   start: number;
@@ -175,10 +154,19 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
   const visual = useRef(new Map<string, NoteVisual>());
   const lastViewKey = useRef<string | null>(null);
   const { view, doc, notes } = studio;
+  const theme = useEditorTheme();
+  const tokens = theme.tokens;
+  const trackIdx = activeTrackColorIndex(theme, studio.activeTrackId, doc.tracks);
+  const palette = useMemo(() => notePaletteOf(theme, trackIdx), [theme, trackIdx]);
+  const phonemePalette = useMemo(() => phonemePaletteOf(theme, trackIdx), [theme, trackIdx]);
+  const trackBaseColor = baseColorOf(theme, trackIdx);
+  const selectedNoteBorder = palette.selectedBorder || tokens.accent;
+  const mutedNoteText = palette.mutedText || tokens.textSecondary;
   const px = view.pxPerTick;
   const rowH = view.rowHeight;
   const ppq = doc.ticksPerBeat;
   const gridH = Math.max(80, size.h - GRID_TOP - LANE_H);
+  const gridBottom = size.h - LANE_H;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -243,6 +231,17 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     }
     return items;
   }, [ppq, viewport]);
+
+  /** 细分吸附线（纯展示）：步长 ppq / view.snap（自动吸附开启时即当前吸附步长），间距过密时省略。 */
+  const subdivisions = useMemo(() => {
+    const step = view.snap > 0 ? ppq / view.snap : 0;
+    if (step <= 0 || step * px < AUTO_SNAP_MIN_PX) return [];
+    const items: number[] = [];
+    for (let tick = Math.floor(viewport.fromTick / step) * step; tick <= viewport.toTick; tick += step) {
+      items.push(tick);
+    }
+    return items;
+  }, [ppq, view.snap, px, viewport]);
 
   const rows = useMemo(() => {
     const items: Array<{ midi: number; y: number; black: boolean }> = [];
@@ -1109,7 +1108,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     position: 'relative',
     flex: 1,
     minHeight: 320,
-    background: 'var(--os-canvas, #12161c)',
+    background: tokens.canvas,
     overflow: 'hidden',
     cursor: gestureActive ? (gesture?.cursor ?? baseCursor) : baseCursor,
     outline: 'none',
@@ -1117,7 +1116,14 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     userSelect: 'none',
     WebkitUserSelect: 'none',
     WebkitTouchCallout: 'none',
-    boxShadow: focused ? 'inset 0 0 0 1px rgba(34, 211, 238, 0.3)' : undefined,
+    boxShadow: focused ? `inset 0 0 0 1px ${tokens.accentMuted}` : undefined,
+  };
+  const statusFillOf = (status: string): string => {
+    if (status === 'ready') return tokens.statusSuccess;
+    if (status === 'rendering') return tokens.accent;
+    if (status === 'queued') return tokens.statusWarning;
+    if (status === 'failed') return tokens.statusError;
+    return tokens.borderSubtle;
   };
 
   return (
@@ -1147,14 +1153,23 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
         onContextMenu={(e) => e.evt.preventDefault()}
       >
         <Layer listening={false}>
-          <Rect x={0} y={0} width={size.w} height={size.h} fill="#12161c" />
-          <Rect x={0} y={GRID_TOP} width={LEFT} height={gridH} fill="#0d1116" />
-          {rows.map((row) => (
-            <Rect key={`bg${row.midi}`} x={LEFT} y={row.y} width={size.w - LEFT} height={rowH} fill={row.black ? '#171c23' : '#1b212a'} />
-          ))}
-          <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={size.w - LEFT} clipHeight={size.h - GRID_TOP}>
+          <Rect x={0} y={0} width={size.w} height={size.h} fill={tokens.canvas} />
+          <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={Math.max(0, gridBottom - GRID_TOP)}>
+            {rows.map((row) => (
+              <Rect key={`bg${row.midi}`} x={LEFT} y={row.y} width={size.w - LEFT} height={rowH + 0.5} fill={row.black ? tokens.rowBlack : tokens.rowWhite} />
+            ))}
+          </Group>
+          <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={Math.max(0, gridBottom - GRID_TOP)}>
+            {rows.map((row) =>
+              row.midi % 12 === 0 ? (
+                <Line key={`oct${row.midi}`} points={[LEFT, crisp(row.y + rowH), size.w, crisp(row.y + rowH)]} stroke={tokens.octaveDivider} strokeWidth={1} opacity={0.7} />
+              ) : null,
+            )}
+            {subdivisions.map((tick) => (
+              <Line key={`sub${tick}`} points={[crisp(xOf(tick)), GRID_TOP, crisp(xOf(tick)), gridBottom]} stroke={tokens.gridSubdivision} strokeWidth={1} />
+            ))}
             {beats.map((beat) => (
-              <Line key={`beat${beat.tick}`} points={[xOf(beat.tick), GRID_TOP, xOf(beat.tick), size.h]} stroke={beat.bar ? '#343d4c' : '#232a34'} strokeWidth={beat.bar ? 1.5 : 1} />
+              <Line key={`beat${beat.tick}`} points={[crisp(xOf(beat.tick)), GRID_TOP, crisp(xOf(beat.tick)), gridBottom]} stroke={beat.bar ? tokens.gridBar : tokens.gridBeat} strokeWidth={1} />
             ))}
           </Group>
         </Layer>
@@ -1182,11 +1197,12 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
             const muted = studio.dropped.has(note.id);
             const unknown = !muted && studio.unknownNotes.has(note.id) && draft.size === 0;
             const lyric = studio.syllableByNote.get(note.id)?.lyric ?? note.lyric.trim();
-            const width = Math.max(2, note.length * px - 1);
+            const noteWidth = note.length * px;
+            const width = Math.max(2, noteWidth - 1.5);
             const pressed = (drag?.kind === 'move' || drag?.kind === 'resize') && draft.has(note.id);
-            const fill = muted ? '#39414c' : pressed ? (selected ? '#6cb8ff' : '#57a8f2') : selected ? '#4da3ff' : '#2f7fe0';
-            const stroke = unknown ? '#ff5a5a' : pressed ? '#eaf6ff' : selected ? '#cbe6ff' : '#0d1116';
-            const strokeWidth = unknown ? 2 : pressed ? 1.5 : 1;
+            const fill = muted ? palette.mutedFill : pressed || selected ? palette.selectedFill : palette.fill;
+            const stroke = unknown ? tokens.noteError : muted ? palette.mutedBorder : selected || pressed ? selectedNoteBorder : palette.border;
+            const strokeWidth = unknown || selected || pressed ? 1.5 : 1;
             const opacity = (muted ? 0.5 : 1) * noteAlpha;
             visual.current.set(note.id, { start: note.start, length: note.length, midi: note.midi, fill, opacity, stroke, strokeWidth });
             return (
@@ -1218,27 +1234,39 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                 }}
               >
                 <Rect
-                  x={0}
-                  y={1}
+                  x={0.75}
+                  y={0.75}
                   width={width}
-                  height={Math.max(3, rowH - 2)}
+                  height={Math.max(3, rowH - 1.5)}
                   cornerRadius={2}
                   fill={fill}
                   stroke={stroke}
                   strokeWidth={strokeWidth}
-                  shadowColor="rgba(34, 211, 238, 0.55)"
-                  shadowBlur={pressed ? 10 : 0}
                 />
-                {lyric && width > 26 && (
+                {lyric && noteWidth > 26 && (
                   <Text
                     text={lyric}
-                    x={3}
-                    y={rowH / 2 - 7}
-                    width={width - 6}
+                    x={4}
+                    y={1}
+                    width={Math.max(0, width - 8)}
+                    height={Math.max(3, rowH - 2)}
                     align="center"
+                    verticalAlign="middle"
+                    wrap="none"
                     fontSize={11}
-                    fill={muted ? '#8b97a8' : '#f2f7ff'}
-                    fontFamily="system-ui, sans-serif"
+                    fill={muted ? mutedNoteText : palette.text}
+                    fontFamily={EDITOR_FONTS.sans}
+                    listening={false}
+                  />
+                )}
+                {selected && !muted && width > 14 && (
+                  <Rect
+                    x={width - 5}
+                    y={(rowH - Math.max(2, rowH * 0.4)) / 2}
+                    width={2}
+                    height={Math.max(2, rowH * 0.4)}
+                    fill={palette.text}
+                    opacity={0.55}
                     listening={false}
                   />
                 )}
@@ -1264,7 +1292,9 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
               yOf={yOf}
               px={px}
               rowH={rowH}
-              gridBottom={size.h - LANE_H}
+              gridBottom={gridBottom}
+              noteStroke={selectedNoteBorder}
+              lineColor={phonemePalette.activeLine}
               onDone={() => setFlashes((items) => items.filter((item) => item.key !== f.key))}
             />
           ))}
@@ -1289,9 +1319,12 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
 
         {/* 键位栏 + 标尺 + 段状态带 + 底部音素编辑 lane（默认吃事件：琴键与边界手柄可点） */}
         <Layer>
-          <Rect x={0} y={0} width={size.w} height={RULER_H} fill="#0d1116" />
-          <Rect x={0} y={RULER_H} width={LEFT} height={SEG_H} fill="#0d1116" />
-          <Rect x={0} y={size.h - LANE_H} width={size.w} height={LANE_H} fill="#0d1116" />
+          <Rect x={0} y={0} width={size.w} height={RULER_H} fill={tokens.panel} />
+          <Rect x={0} y={RULER_H} width={LEFT} height={SEG_H} fill={tokens.panel} />
+          <Rect x={0} y={size.h - LANE_H} width={size.w} height={LANE_H} fill={tokens.panel} />
+          {/* 左侧琴键：整块白键铺底，黑键只画左半段露出右侧白键底色 */}
+          <Rect x={0} y={GRID_TOP} width={LEFT} height={gridH} fill={tokens.keyWhite} listening={false} />
+          <Group clipX={0} clipY={GRID_TOP} clipWidth={LEFT} clipHeight={Math.max(0, gridBottom - GRID_TOP)}>
           {rows.map((row) => (
             <Group key={`key${row.midi}`}>
               <Rect
@@ -1299,8 +1332,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                 y={row.y}
                 width={LEFT}
                 height={rowH}
-                fill={activePianoKey === row.midi ? (row.black ? '#31465e' : '#9fc7ee') : row.black ? '#0a0d11' : '#e8ecf2'}
-                stroke="#232a34"
+                fill={row.black ? 'transparent' : tokens.keyWhite}
                 onMouseDown={(e) => {
                   e.cancelBubble = true;
                   if (e.evt.button === 0) {
@@ -1321,23 +1353,85 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                   }
                 }}
               />
-              {row.midi % 12 === 0 && (
-                <Text text={`C${Math.floor(row.midi / 12) - 1}`} x={5} y={row.y + rowH / 2 - 5} fontSize={9} fill={row.black ? '#b7c2d0' : '#1d2633'} fontFamily="ui-monospace, monospace" />
+              <Line points={[0, crisp(row.y + rowH), LEFT, crisp(row.y + rowH)]} stroke={tokens.keyDivider} strokeWidth={1} listening={false} />
+              {row.black && (
+                <Rect
+                  x={0}
+                  y={crisp(row.y)}
+                  width={LEFT * 0.6}
+                  height={Math.max(3, rowH)}
+                  fill={tokens.keyBlack}
+                  cornerRadius={2}
+                  listening={false}
+                />
+              )}
+              {activePianoKey === row.midi && (
+                <Rect
+                  x={0}
+                  y={row.y}
+                  width={row.black ? LEFT * 0.6 : LEFT}
+                  height={Math.max(3, rowH)}
+                  fill={trackBaseColor}
+                  opacity={row.black ? 0.95 : 0.8}
+                  listening={false}
+                />
+              )}
+              {row.midi % 12 === 0 && rowH >= 11 && (
+                <Text
+                  text={`C${Math.floor(row.midi / 12) - 1}`}
+                  x={0}
+                  y={row.y}
+                  width={LEFT - 6}
+                  height={rowH}
+                  align="right"
+                  verticalAlign="middle"
+                  fontSize={10}
+                  fill={tokens.keyBlack}
+                  fontFamily={EDITOR_FONTS.mono}
+                  listening={false}
+                />
               )}
             </Group>
           ))}
-          <Group clipX={LEFT} clipY={0} clipWidth={size.w - LEFT} clipHeight={RULER_H}>
+          </Group>
+          <Group clipX={LEFT} clipY={0} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={RULER_H} listening={false}>
             {beats.map((beat) => (
               <Group key={`tick${beat.tick}`}>
-                <Line points={[xOf(beat.tick), 3, xOf(beat.tick), RULER_H]} stroke={beat.bar ? '#5c6a80' : '#333c49'} />
-                {beat.label && <Text text={`${Math.round(beat.tick / ppq / 4) + 1}`} x={xOf(beat.tick) + 3} y={4} fontSize={10} fill="#6b7688" fontFamily="ui-monospace, monospace" />}
+                <Line
+                  points={[crisp(xOf(beat.tick)), beat.bar ? RULER_H - 13 : RULER_H - 7, crisp(xOf(beat.tick)), RULER_H]}
+                  stroke={beat.bar ? tokens.rulerBarTick : tokens.rulerBeatTick}
+                  strokeWidth={1}
+                />
+                {beat.bar && (ppq * px >= 36 || beat.label) && (
+                  <Text
+                    text={`${Math.round(beat.tick / ppq / 4) + 1}`}
+                    x={xOf(beat.tick) + 4}
+                    y={4}
+                    fontSize={11}
+                    fill={tokens.rulerBeatScale}
+                    fontFamily={EDITOR_FONTS.mono}
+                  />
+                )}
               </Group>
             ))}
           </Group>
-          <Line points={[LEFT, RULER_H, size.w, RULER_H]} stroke="#2b3340" />
-          <Line points={[LEFT, GRID_TOP, size.w, GRID_TOP]} stroke="#3a4457" />
-          <Line points={[LEFT, size.h - LANE_H, size.w, size.h - LANE_H]} stroke="#3d4757" />
-          <Text text="音素时长" x={6} y={size.h - LANE_H / 2 - 6} fontSize={9} fill="#8b97a8" fontFamily="ui-monospace, monospace" listening={false} />
+          <Line points={[crisp(LEFT), 0, crisp(LEFT), gridBottom]} stroke={tokens.borderSubtle} strokeWidth={1} listening={false} />
+          <Line points={[0, crisp(RULER_H), size.w, crisp(RULER_H)]} stroke={tokens.borderSubtle} strokeWidth={1} listening={false} />
+          <Line points={[0, crisp(GRID_TOP), size.w, crisp(GRID_TOP)]} stroke={tokens.borderSubtle} strokeWidth={1} listening={false} />
+          <Line points={[0, crisp(gridBottom), size.w, crisp(gridBottom)]} stroke={tokens.borderSubtle} strokeWidth={1} listening={false} />
+          <Text
+            text="音素"
+            x={0}
+            y={size.h - LANE_H}
+            width={LEFT}
+            height={LANE_H}
+            align="center"
+            verticalAlign="middle"
+            fontSize={10}
+            fill={tokens.textSecondary}
+            fontFamily={EDITOR_FONTS.sans}
+            listening={false}
+          />
           {studio.views.map((item) => {
             const from = Math.max(LEFT, xOf(item.segment.startTick));
             const to = Math.min(size.w, xOf(item.segment.endTick));
@@ -1346,23 +1440,23 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
               <Rect
                 key={`seg${item.segment.index}`}
                 x={from}
-                y={RULER_H + 1}
+                y={RULER_H}
                 width={Math.max(2, to - from)}
-                height={SEG_H - 2}
-                fill={STATUS_FILL[item.status] ?? STATUS_FILL.idle}
-                opacity={item.status === 'idle' ? 0.55 : 0.95}
+                height={SEG_H}
+                fill={statusFillOf(item.status)}
+                opacity={item.status === 'idle' ? 0.4 : 0.8}
               />
             );
           })}
           {!studio.resolverReady && notes.some((note) => note.lyric.trim() !== '' && !note.syllable) && (
-            <Text text="词典未就绪：无显式音素的歌词待声库加载" x={LEFT + 6} y={size.h - LANE_H + 8} fontSize={10} fill="#5d6776" fontFamily="system-ui, sans-serif" listening={false} />
+            <Text text="词典未就绪：无显式音素的歌词待声库加载" x={LEFT + 6} y={size.h - LANE_H / 2 - 6} fontSize={10} fill={tokens.textSecondary} fontFamily={EDITOR_FONTS.sans} listening={false} />
           )}
           <Group clipX={LEFT} clipY={size.h - LANE_H} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={LANE_H}>
           {phonemeCells.map((cell, i) => {
             const from = xOf(cell.from);
             const width = (cell.to - cell.from) * px;
             if (from + width < LEFT || from > size.w) return null;
-            const y = size.h - LANE_H + 2;
+            const y = size.h - LANE_H + 5;
             const rest = cell.block.rest;
             const unknown = cell.block.unknown;
             return (
@@ -1371,21 +1465,27 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                   x={from}
                   y={y}
                   width={Math.max(1, width)}
-                  height={LANE_H - 6}
-                  fill={unknown ? PHONEME_COLOR.unknown : rest ? PHONEME_COLOR.rest : cell.dragging ? PHONEME_COLOR.voiceDragging : PHONEME_COLOR.voice}
-                  stroke={unknown ? PHONEME_COLOR.borderUnknown : rest ? PHONEME_COLOR.borderRest : cell.dragging ? PHONEME_COLOR.borderDragging : PHONEME_COLOR.border}
-                  strokeWidth={cell.dragging ? 1.5 : 1.25}
-                  dash={rest ? [3, 2] : undefined}
+                  height={LANE_H - 10}
+                  cornerRadius={2}
+                  fill={unknown ? phonemePalette.unknownFill : rest ? phonemePalette.restFill : cell.dragging ? phonemePalette.voiceDraggingFill : phonemePalette.voiceFill}
+                  stroke={unknown ? phonemePalette.unknownBorder : rest ? phonemePalette.restBorder : cell.dragging ? phonemePalette.activeLine : phonemePalette.voiceBorder}
+                  strokeWidth={cell.dragging ? 1.5 : 1}
+                  dash={rest ? [3, 3] : undefined}
                   listening={false}
                 />
                 {width > 24 && (
                   <Text
                     text={cell.block.token.replace(/^[a-z]+\//, '')}
                     x={from + 2}
-                    y={y + 2}
-                    fontSize={10}
-                    fill={unknown ? PHONEME_COLOR.textUnknown : rest ? PHONEME_COLOR.textRest : PHONEME_COLOR.text}
-                    fontFamily="ui-monospace, monospace"
+                    y={y}
+                    width={width - 4}
+                    height={LANE_H - 10}
+                    align="center"
+                    verticalAlign="middle"
+                    wrap="none"
+                    fontSize={11}
+                    fill={unknown ? phonemePalette.unknownText : rest ? phonemePalette.restText : phonemePalette.textOnVoice}
+                    fontFamily={EDITOR_FONTS.mono}
                     listening={false}
                   />
                 )}
@@ -1395,10 +1495,10 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
           </Group>
           {/* 拖动中的边界高亮线 + 手柄悬停提示线 */}
           {draggingBoundary !== null && (
-            <Rect x={xOf(draggingBoundary) - 1} y={size.h - LANE_H} width={2} height={LANE_H} fill={PHONEME_COLOR.activeLine} listening={false} />
+            <Line points={[crisp(xOf(draggingBoundary)), size.h - LANE_H, crisp(xOf(draggingBoundary)), size.h]} stroke={phonemePalette.activeLine} strokeWidth={2} listening={false} />
           )}
           {!drag && hoverHandleTick !== null && (
-            <Rect x={xOf(hoverHandleTick) - 1} y={size.h - LANE_H} width={2} height={LANE_H} fill={PHONEME_COLOR.hoverLine} listening={false} />
+            <Line points={[crisp(xOf(hoverHandleTick)), size.h - LANE_H, crisp(xOf(hoverHandleTick)), size.h]} stroke={phonemePalette.hoverLine} strokeWidth={1} listening={false} />
           )}
           {/* 可拖共享边界手柄：非 locked 相邻块之间（拖拽只做两音素间的时长转移） */}
           {studio.views.map((item) =>
@@ -1439,16 +1539,16 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
 
         {drag?.kind === 'marquee' && (
           <Layer listening={false}>
-            {/* 框选进行中：全画布压暗提示；选框置顶并归属网格区剪裁（置顶 overlay 惯例） */}
-            <Rect x={0} y={0} width={size.w} height={size.h} fill="rgba(0, 0, 0, 0.3)" />
-            <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={size.w - LEFT} clipHeight={Math.max(0, size.h - GRID_TOP - LANE_H)}>
+            {/* 选框置顶并归属网格区剪裁（置顶 overlay 惯例） */}
+            <Group clipX={LEFT} clipY={GRID_TOP} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={Math.max(0, size.h - GRID_TOP - LANE_H)}>
               <Rect
                 x={Math.min(xOf(drag.fromTick), xOf(drag.toTick))}
                 y={Math.min(yOf(drag.fromMidi), yOf(drag.toMidi))}
                 width={Math.abs(drag.toTick - drag.fromTick) * px}
                 height={Math.abs(drag.toMidi - drag.fromMidi) * rowH + rowH}
-                fill="rgba(77,163,255,0.14)"
-                stroke="#4da3ff"
+                fill={tokens.selectionFill}
+                stroke={tokens.selectionBorder}
+                strokeWidth={1}
                 dash={[4, 3]}
               />
             </Group>
@@ -1457,9 +1557,9 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
 
         <Layer listening={false}>
           {/* 播放头归属内容列：缩放动画逐帧改写 scrollX/px，xOf 漂移越界时剪裁在键位栏之外 */}
-          <Group clipX={LEFT} clipY={0} clipWidth={size.w - LEFT} clipHeight={size.h}>
-            <Line points={[xOf(playheadTick), 0, xOf(playheadTick), size.h]} stroke="#ffd166" strokeWidth={1.5} />
-            <Circle x={xOf(playheadTick)} y={RULER_H / 2} radius={4} fill="#ffd166" />
+          <Group clipX={LEFT} clipY={0} clipWidth={Math.max(0, size.w - LEFT)} clipHeight={size.h}>
+            <Line points={[crisp(xOf(playheadTick)), 0, crisp(xOf(playheadTick)), size.h]} stroke={tokens.playhead} strokeWidth={1} />
+            <Line closed points={[xOf(playheadTick) - 5, 0, xOf(playheadTick) + 5, 0, xOf(playheadTick), 7]} fill={tokens.playhead} />
           </Group>
         </Layer>
       </Stage>
@@ -1471,7 +1571,21 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
         </HotkeysProvider>
       )}
       {hint && (
-        <div style={{ position: 'absolute', right: 12, top: 3, fontSize: 11, color: studio.dropped.size ? '#e8a19c' : '#8b97a8', fontFamily: 'system-ui, sans-serif', pointerEvents: 'none' }}>
+        <div
+          style={{
+            position: 'absolute',
+            right: 10,
+            top: GRID_TOP + 6,
+            fontSize: 11,
+            color: studio.dropped.size ? tokens.statusError : tokens.textSecondary,
+            fontFamily: EDITOR_FONTS.sans,
+            pointerEvents: 'none',
+            background: withAlpha(tokens.popup, 0.88),
+            padding: '2px 8px',
+            borderRadius: 4,
+            border: `1px solid ${tokens.borderSubtle}`,
+          }}
+        >
           {hint}
         </div>
       )}
@@ -1573,6 +1687,8 @@ function NoteMenu({
   menu: { x: number; y: number; noteId: string };
   onClose: () => void;
 }) {
+  const theme = useEditorTheme();
+  const t = theme.tokens;
   const multi = studio.selection.size > 1 && studio.selection.has(menu.noteId);
   const [filling, setFilling] = useState(false);
   const [fillText, setFillText] = useState('');
@@ -1585,17 +1701,6 @@ function NoteMenu({
   // 菜单层独占键盘（外层画布 scope 挂起）：Esc 关闭菜单；输入框中同样生效。
   useHotkey('Escape', onClose);
 
-  const item: CSSProperties = {
-    padding: '7px 10px',
-    fontSize: 13,
-    textAlign: 'left',
-    background: 'transparent',
-    color: '#e6edf6',
-    border: 'none',
-    borderRadius: 5,
-    cursor: 'pointer',
-    whiteSpace: 'nowrap',
-  };
   const box: CSSProperties = {
     position: 'absolute',
     left: menu.x,
@@ -1603,13 +1708,13 @@ function NoteMenu({
     zIndex: 10,
     display: 'flex',
     flexDirection: 'column',
-    minWidth: 138,
+    minWidth: 144,
     padding: 4,
     gap: 2,
-    background: 'rgba(18,22,28,0.96)',
-    border: '1px solid #3a4457',
-    borderRadius: 8,
-    boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+    background: withAlpha(t.popup, 0.97),
+    border: `1px solid ${t.border}`,
+    borderRadius: 6,
+    boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
   };
   const run = (action: () => void): void => {
     action();
@@ -1624,7 +1729,7 @@ function NoteMenu({
   if (filling) {
     return (
       <div
-        style={{ ...box, minWidth: 176 }}
+        style={{ ...box, minWidth: 184, gap: 6 }}
         onMouseDown={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
       >
@@ -1639,14 +1744,14 @@ function NoteMenu({
             if (e.key === 'Enter') applyFill();
             else if (e.key === 'Escape') onClose();
           }}
-          style={{ padding: '5px 8px', fontSize: 13, background: '#1b212a', color: '#e6edf6', border: '1px solid #3a4457', borderRadius: 3, outline: 'none', minWidth: 0 }}
+          style={{ height: 24, padding: '0 8px', fontSize: 12, background: t.input, color: t.text, border: `1px solid ${t.border}`, borderRadius: 4, outline: 'none', minWidth: 0, fontFamily: EDITOR_FONTS.sans }}
         />
-        <div style={{ fontSize: 10, color: '#6b7688', padding: '2px 4px', whiteSpace: 'normal' }}>
+        <div style={{ fontSize: 10, color: t.textSecondary, padding: '0 2px', whiteSpace: 'normal', fontFamily: EDITOR_FONTS.sans }}>
           空格分段 · 按时间顺序填入 {multi ? studio.selection.size : 1} 个音符 · 回车确认 / Esc 取消
         </div>
         <div style={{ display: 'flex', gap: 4 }}>
-          <button style={{ ...item, flex: 1, textAlign: 'center', background: '#2a5d43' }} onClick={applyFill}>填入</button>
-          <button style={{ ...item, flex: 1, textAlign: 'center', background: '#232a34', color: '#9fb0c4' }} onClick={onClose}>取消</button>
+          <MenuButton primary flex={1} textAlign="center" onClick={applyFill}>填入</MenuButton>
+          <MenuButton flex={1} textAlign="center" onClick={onClose}>取消</MenuButton>
         </div>
       </div>
     );
@@ -1659,29 +1764,70 @@ function NoteMenu({
       onPointerDown={(e) => e.stopPropagation()}
     >
       {studio.selection.size <= 1 && (
-        <button
-          style={item}
+        <MenuButton
           onClick={() => run(() => {
             studio.setSelection(new Set([menu.noteId]));
             studio.setEditing({ id: menu.noteId, field: 'lyric' });
           })}
         >
           编辑歌词
-        </button>
+        </MenuButton>
       )}
-      <button style={item} onClick={() => setFilling(true)}>填入歌词</button>
-      <button style={item} onClick={() => run(() => (multi ? studio.removeSelection() : studio.removeNotes([menu.noteId])))}>
+      <MenuButton onClick={() => setFilling(true)}>填入歌词</MenuButton>
+      <MenuButton onClick={() => run(() => (multi ? studio.removeSelection() : studio.removeNotes([menu.noteId])))}>
         删除{multi ? `（${studio.selection.size}）` : ''}
-      </button>
-      <button style={item} onClick={() => run(() => studio.splitGroups())}>拆分</button>
-      {multi && <button style={item} onClick={() => run(() => studio.mergeGroups())}>合并拖音</button>}
-      <button
-        style={item}
+      </MenuButton>
+      <MenuButton onClick={() => run(() => studio.splitGroups())}>拆分</MenuButton>
+      {multi && <MenuButton onClick={() => run(() => studio.mergeGroups())}>合并拖音</MenuButton>}
+      <MenuButton
         onClick={() => run(() => { void studio.predictPhonemes(multi ? [...studio.selection] : [menu.noteId]); })}
       >
         音素时长预测
-      </button>
+      </MenuButton>
     </div>
+  );
+}
+
+function MenuButton({
+  children,
+  onClick,
+  primary = false,
+  flex,
+  textAlign = 'left',
+}: {
+  children: ReactNode;
+  onClick: () => void;
+  primary?: boolean;
+  flex?: number;
+  textAlign?: 'left' | 'center';
+}) {
+  const theme = useEditorTheme();
+  const t = theme.tokens;
+  const [hover, setHover] = useState(false);
+  const background = primary ? (hover ? t.accentHover : t.accent) : hover ? t.raised : 'transparent';
+  return (
+    <button
+      type="button"
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onClick={onClick}
+      style={{
+        height: 26,
+        padding: '0 8px',
+        fontSize: 12,
+        textAlign,
+        background,
+        color: primary ? t.textOnAccent : t.text,
+        border: 'none',
+        borderRadius: 4,
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+        flex,
+        fontFamily: EDITOR_FONTS.sans,
+      }}
+    >
+      {children}
+    </button>
   );
 }
 
@@ -1714,10 +1860,10 @@ function GhostNote({
   return (
     <Rect
       ref={ref}
-      x={xOf(ghost.start)}
-      y={yOf(ghost.midi) + 1}
-      width={Math.max(2, ghost.length * px - 1)}
-      height={Math.max(3, rowH - 2)}
+      x={xOf(ghost.start) + 0.75}
+      y={yOf(ghost.midi) + 0.75}
+      width={Math.max(2, ghost.length * px - 1.5)}
+      height={Math.max(3, rowH - 1.5)}
       cornerRadius={2}
       fill={ghost.fill}
       opacity={ghost.opacity}
@@ -1728,7 +1874,7 @@ function GhostNote({
   );
 }
 
-/** 编辑反馈闪光：音符松手闪描边、音素边界提交闪青线，透明度衰减后自摘。 */
+/** 编辑反馈闪光：音符松手闪描边、音素边界提交闪高亮线，透明度衰减后自摘。 */
 function FlashMark({
   flash,
   xOf,
@@ -1736,6 +1882,8 @@ function FlashMark({
   px,
   rowH,
   gridBottom,
+  noteStroke,
+  lineColor,
   onDone,
 }: {
   flash: FlashModel;
@@ -1744,6 +1892,8 @@ function FlashMark({
   px: number;
   rowH: number;
   gridBottom: number;
+  noteStroke: string;
+  lineColor: string;
   onDone: () => void;
 }) {
   const ref = useRef<Konva.Rect | null>(null);
@@ -1760,22 +1910,24 @@ function FlashMark({
     return (
       <Rect
         ref={ref}
-        x={xOf(flash.start)}
-        y={yOf(flash.midi) + 1}
-        width={Math.max(2, flash.length * px - 1)}
-        height={Math.max(3, rowH - 2)}
+        x={xOf(flash.start) + 0.75}
+        y={yOf(flash.midi) + 0.75}
+        width={Math.max(2, flash.length * px - 1.5)}
+        height={Math.max(3, rowH - 1.5)}
         cornerRadius={2}
-        stroke="#dff3ff"
-        strokeWidth={2}
+        stroke={noteStroke}
+        strokeWidth={1.5}
         listening={false}
       />
     );
   }
-  return <Rect ref={ref} x={xOf(flash.tick) - 1} y={gridBottom} width={2} height={LANE_H} fill={PHONEME_COLOR.activeLine} listening={false} />;
+  return <Rect ref={ref} x={xOf(flash.tick) - 1} y={gridBottom} width={2} height={LANE_H} fill={lineColor} listening={false} />;
 }
 
 /** 歌词 + 拼音覆写（DOM 覆盖层：中文输入法与候选词需要真实 input）。 */
 function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: number; top: number; refocus: () => void }) {
+  const theme = useEditorTheme();
+  const t = theme.tokens;
   const editing = studio.editing;
   const note = editing ? studio.notes.find((item) => item.id === editing.id) : undefined;
   const [lyric, setLyric] = useState(note?.lyric ?? '');
@@ -1811,13 +1963,13 @@ function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: num
     studio.advanceEditing(note.id, backwards);
   };
 
-  const field: CSSProperties = { width: 58, padding: '2px 4px', fontSize: 13, background: '#1b212a', color: '#e6edf6', border: `1px solid ${unknown ? '#8a4340' : '#3a4457'}`, borderRadius: 3 };
-  const caption: CSSProperties = { fontSize: 9, color: '#6b7688', textAlign: 'center', marginTop: 2 };
+  const field: CSSProperties = { height: 24, width: 58, padding: '0 6px', fontSize: 12, background: t.input, color: t.text, border: `1px solid ${unknown ? t.statusError : t.border}`, borderRadius: 4, outline: 'none', fontFamily: EDITOR_FONTS.sans };
+  const caption: CSSProperties = { fontSize: 10, color: t.textSecondary, textAlign: 'center', marginTop: 3, fontFamily: EDITOR_FONTS.sans };
 
   return (
     <div
       data-lyric-editor
-      style={{ position: 'absolute', left, top, zIndex: 4, display: 'flex', gap: 6, alignItems: 'flex-start', background: 'rgba(18,22,28,0.94)', padding: 6, borderRadius: 4, boxShadow: '0 4px 14px rgba(0,0,0,0.45)' }}
+      style={{ position: 'absolute', left, top, zIndex: 4, display: 'flex', gap: 6, alignItems: 'flex-start', background: withAlpha(t.popup, 0.97), border: `1px solid ${t.border}`, padding: 6, borderRadius: 6, boxShadow: '0 4px 14px rgba(0,0,0,0.4)' }}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div>
@@ -1859,20 +2011,21 @@ function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: num
               refocus();
             }
           }}
-          style={{ ...field, fontFamily: 'ui-monospace, monospace' }}
+          style={{ ...field, fontFamily: EDITOR_FONTS.mono }}
         />
         <div style={caption}>{unknown ? '未解析 · 必填覆写' : '发音覆写'}</div>
       </div>
       {candidates.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
           {candidates.map((item) => (
             <button
               key={item}
+              type="button"
               onClick={() => {
                 setPinyin(item);
                 studio.patchPinyin(note.id, item);
               }}
-              style={{ fontSize: 11, padding: '1px 5px', background: '#232a34', color: '#9fb0c4', border: '1px solid #3a4457', borderRadius: 3, cursor: 'pointer' }}
+              style={{ height: 20, fontSize: 11, padding: '0 6px', background: t.raised, color: t.text, border: `1px solid ${t.borderSubtle}`, borderRadius: 4, cursor: 'pointer', fontFamily: EDITOR_FONTS.mono }}
             >
               {item}
             </button>
