@@ -34,7 +34,66 @@ export interface PianoOverlaySpec {
   id: string;
   /** `under-notes` 在背景网格之上、音符之下；`over-notes` 在音符之上。 */
   slot: 'under-notes' | 'over-notes';
+  /** 叠加层整体不透明度（0..1，默认 1）。 */
+  opacity?: number;
   render: (ctx: PianoOverlayContext) => ReactNode;
+}
+
+/** 内置音符钢琴窗的主窗口 id。 */
+export const PIANO_ROLL_WINDOW_ID = 'piano-roll';
+
+/** 曲线窗口绘制/取值点：横坐标 tick，纵坐标为曲线自身值域（MIDI 曲线即 MIDI 音高值）。 */
+export interface CurveValuePoint {
+  tick: number;
+  value: number;
+}
+
+/** 曲线窗口渲染上下文：x 按共享时间轴映射，y 按该曲线窗口自身的值域或音高映射。 */
+export interface CurveWindowContext {
+  xOf: (tick: number) => number;
+  tickAtX: (x: number) => number;
+  yOf: (value: number) => number;
+  valueAtY: (y: number) => number;
+  /** 网格区矩形（px，相对画布左上角）。 */
+  grid: { left: number; top: number; width: number; height: number };
+  viewportTicks: { from: number; to: number };
+  focused: boolean;
+  studio: Studio;
+}
+
+/**
+ * 曲线窗口描述：既可作为独立主窗口占满主画布，也可作为子窗口叠加在其他主窗口上。
+ * 库不理解曲线含义，不硬编码任何具体曲线 id。
+ */
+export interface CurveWindowSpec {
+  id: string;
+  /** 展示名（缺省取 CurvePreset.label 或 id）。 */
+  label?: string;
+  /** 曲线颜色（缺省取 CurvePreset.color 或主题色板循环色）。 */
+  color?: string;
+  /** 值域下限（缺省 0 或 CurvePreset.min）。 */
+  min?: number;
+  /** 值域上限（缺省 1 或 CurvePreset.max，保证大于 min）。 */
+  max?: number;
+  /** y 轴语义：'value' 按 min..max 映射网格高度（默认）；'midi' 叠加在钢琴窗上时按琴键行中心对齐。 */
+  yAxis?: 'value' | 'midi';
+  /** 绑定的 track.curves 曲线 id（缺省等于 id）。 */
+  curveId?: string;
+  /** 未传 windowGroups 自动派生默认分组时，默认并入哪些窗口所在的分组（填窗口 id，如 PIANO_ROLL_WINDOW_ID）。 */
+  defaultOverlayOn?: string[];
+  /** 叠加在钢琴窗时位于音符之下还是之上（默认 'over-notes'）。 */
+  slot?: 'under-notes' | 'over-notes';
+  /** 只读曲线：仍可作主窗口或子窗口显示，但不接收画笔写入。 */
+  readonly?: boolean;
+  /** 自定义采样读取（不填则读取绑定的 track.curves 曲线）。 */
+  readValues?: (studio: Studio) => { stepTick: number; values: Array<number | null> } | null;
+  /** 自定义画笔提交（松手一次调用；不填则写绑定的 track.curves 曲线，走内置撤销栈）。 */
+  onPaintLine?: (points: readonly CurveValuePoint[], studio: Studio) => void;
+  /**
+   * 自定义 Konva 绘制内容（不填则用内置折线/锚点渲染 readValues 采样）。
+   * 返回节点应保持自身基准不透明度，焦点/非焦点不透明度由外层 Group/Layer 统一施加。
+   */
+  render?: (ctx: CurveWindowContext) => ReactNode;
 }
 
 /** 画布手势事件点：像素坐标已换算为 tick / MIDI，宿主自行决定值域映射。 */
@@ -146,7 +205,19 @@ export interface UseScoreEditorOptions {
   suspendAutoPrewarm?: boolean;
 }
 
-/** 宿主预置的参数曲线描述：编辑器不理解曲线含义，仅用于值域/配色/默认值。 */
+/** 窗口分组配置：前台时组内窗口全部对等展示，不区分主/子，只有焦点与非焦点。 */
+export interface WindowGroup {
+  /** 分组 id（菜单内唯一）。 */
+  id: string;
+  /** 菜单展示名（如 '旋律' / '唱法'）。 */
+  label: string;
+  /** 分组包含的全部窗口 id（PIANO_ROLL_WINDOW_ID 或曲线窗口 id），在前台时全部展示。 */
+  windowIds: string[];
+  /** 主窗口：当该分组被展示时默认提供信息（默认焦点）的窗口 id。 */
+  mainWindowId: string;
+}
+
+/** 宿主预置的参数曲线描述：编辑器不理解曲线含义，仅用于值域/配色/默认值与曲线窗口派生。 */
 export interface CurvePreset {
   /** 曲线标识（宿主约定，如 'pitch' / 'breathiness'）。 */
   id: string;
@@ -163,12 +234,18 @@ export interface CurvePreset {
 export interface ScoreEditorProps extends UseScoreEditorOptions {
   /** 抽屉“渲染”分组的宿主自定义内容（声库/音色/高级设置等）。 */
   renderSettingsSlot?: ReactNode;
-  /** 参数曲线预设（宿主可定义 id/值域/标签/颜色；缺省用 0..1 与自动配色）。 */
+  /** 参数曲线预设（定义 id/值域/标签/颜色/默认值；同时作为可用曲线窗口来源）。 */
   curvePresets?: CurvePreset[];
   /** 钢琴窗叠加层（宿主自定义绘制，slot 决定在音符之上或之下）；层不接收输入事件。 */
   pianoOverlays?: PianoOverlaySpec[];
-  /** 是否显示内置底部 CurveLane（默认 true）。 */
-  showCurveLane?: boolean;
+  /** 额外接入或覆盖的曲线窗口（与 track.curves / curvePresets 派生的曲线窗口合并，同 id 字段覆盖）。 */
+  curveWindows?: CurveWindowSpec[];
+  /**
+   * 窗口分组列表（下拉菜单项）。选中某分组时其 windowIds 全部展示在画布上，
+   * 焦点默认落在 mainWindowId 上，组内只有焦点与非焦点之分。
+   * 缺省自动派生：音符窗分组（带 defaultOverlayOn 曲线）+ 每个曲线窗口各一组。
+   */
+  windowGroups?: WindowGroup[];
   /** 音符整体不透明度（0..1，默认 1）；宿主开启叠加编辑工具时可调低以突出曲线。 */
   noteOpacity?: number;
   /** 画布手势接管：active 且 onDown 返回 true 时，PianoRoll 跳过音符编辑/平移，把本次笔画路由给宿主。 */

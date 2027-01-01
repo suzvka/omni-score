@@ -1,8 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Line } from 'react-konva';
-import { ScoreEditor, createAudioAsset, registerAudioAsset, useEditorTheme } from '../src/react/index';
-import type { EditorBackend, CurvePreset, PianoOverlayContext, PianoOverlaySpec } from '../src/react/index';
+import { ScoreEditor, createAudioAsset, registerAudioAsset, PIANO_ROLL_WINDOW_ID } from '../src/react/index';
+import type { EditorBackend, CurvePreset, CurveWindowSpec, WindowGroup } from '../src/react/index';
 import type { StudioDoc, StudioNote } from '../src/core/types';
 
 const DICT: Record<string, string[]> = {
@@ -151,6 +150,12 @@ function buildDoc(): StudioDoc {
     const beatPos = tick / 480;
     energy.push(0.5 + 0.28 * Math.sin(beatPos * 0.85) + 0.12 * Math.cos(beatPos * 3.1));
   }
+  const pitchValues = makePitchSeries(mainNotes, count);
+  const breathiness: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const beatPos = (i * stepTick) / 480;
+    breathiness.push(Math.round((0.25 + 0.12 * Math.sin(beatPos * 1.7) + 0.05 * Math.cos(beatPos * 4.3)) * 1000) / 1000);
+  }
   return {
     version: 2,
     name: '春晓 · 视觉验收工程',
@@ -165,7 +170,11 @@ function buildDoc(): StudioDoc {
         notes: mainNotes,
         curves: {
           stepTick,
-          curves: [{ id: 'energy', values: energy }],
+          curves: [
+            { id: 'energy', values: energy },
+            { id: 'breathiness', values: breathiness },
+            { id: 'pitch', values: pitchValues },
+          ],
         },
       },
       {
@@ -221,33 +230,8 @@ registerMockAudio();
 const CURVE_PRESETS: CurvePreset[] = [
   { id: 'energy', label: '能量', min: 0, max: 1, value: 0.5, color: '#90cd92' },
   { id: 'breathiness', label: '气声', min: 0, max: 1, value: 0.25, color: '#dea4e0' },
+  { id: 'pitch', label: '音高', min: 48, max: 84, value: 64, color: '#e3b96b' },
 ];
-
-function PitchOverlayLine({ ctx, values }: { ctx: PianoOverlayContext; values: number[] }) {
-  const { tokens } = useEditorTheme();
-  const stepTick = ctx.studio.curves.stepTick > 0 ? ctx.studio.curves.stepTick : STEP_TICK;
-  const maxPoints = 1200;
-  const fromIdx = Math.max(0, Math.floor(ctx.viewportTicks.from / stepTick) - 1);
-  const toIdx = Math.min(values.length - 1, Math.ceil(ctx.viewportTicks.to / stepTick) + 1);
-  if (toIdx < fromIdx || values.length === 0) return null;
-  const stride = Math.max(1, Math.ceil((toIdx - fromIdx + 1) / maxPoints));
-  const indices: number[] = [];
-  for (let i = fromIdx; i <= toIdx; i += stride) indices.push(i);
-  if (indices[indices.length - 1] !== toIdx) indices.push(toIdx);
-  const points: number[] = [];
-  for (const i of indices) {
-    const v = values[i]!;
-    if (!Number.isFinite(v)) continue;
-    points.push(ctx.xOf(i * stepTick), ctx.yOf(v) + ctx.rowHeight / 2);
-  }
-  if (points.length < 4) return null;
-  return (
-    <>
-      <Line points={points} stroke={tokens.canvas} strokeWidth={4} opacity={0.5} lineCap="round" lineJoin="round" listening={false} />
-      <Line points={points} stroke={tokens.curveEdited} strokeWidth={1.6} opacity={0.92} lineCap="round" lineJoin="round" listening={false} />
-    </>
-  );
-}
 
 function HostSettings() {
   const [voice, setVoice] = useState('yungui_lite');
@@ -278,15 +262,13 @@ function HostSettings() {
 function App() {
   const params = new URLSearchParams(window.location.search);
   const [theme, setTheme] = useState<'dark' | 'light'>(params.get('theme') === 'light' ? 'light' : 'dark');
-  const [showCurveLane, setShowCurveLane] = useState(true);
   const [clean, setClean] = useState(params.get('clean') === '1');
-  const pitchSeries = useMemo(() => makePitchSeries(makeNotes(), 16 * 80), []);
   const doc = useMemo(() => buildDoc(), []);
-  const pianoOverlays = useMemo<PianoOverlaySpec[]>(() => [{
-    id: 'playground-pitch',
-    slot: 'under-notes',
-    render: (ctx) => <PitchOverlayLine ctx={ctx} values={pitchSeries} />,
-  }], [pitchSeries]);
+  const curveWindows = useMemo<CurveWindowSpec[]>(() => [{ id: 'pitch', label: '音高', color: '#e3b96b', min: 48, max: 84, yAxis: 'midi', slot: 'under-notes' }], []);
+  const windowGroups = useMemo<WindowGroup[]>(() => [
+    { id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID },
+    { id: 'singing', label: '唱法', windowIds: ['energy', 'breathiness'], mainWindowId: 'energy' },
+  ], []);
 
   if (clean) document.body.classList.add('pg-clean');
   else document.body.classList.remove('pg-clean');
@@ -297,7 +279,6 @@ function App() {
         <strong>omni-score playground</strong>
         <button data-active={theme === 'dark'} onClick={() => setTheme('dark')}>深色主题</button>
         <button data-active={theme === 'light'} onClick={() => setTheme('light')}>浅色主题</button>
-        <button data-active={showCurveLane} onClick={() => setShowCurveLane((v) => !v)}>曲线面板</button>
         <button onClick={() => setClean((c) => !c)}>隐藏顶栏(纯净截图)</button>
       </div>
       <div className="pg-host">
@@ -309,8 +290,8 @@ function App() {
           renderConfig={{ voice: 'demo' }}
           theme={theme}
           curvePresets={CURVE_PRESETS}
-          pianoOverlays={pianoOverlays}
-          showCurveLane={showCurveLane}
+          curveWindows={curveWindows}
+          windowGroups={windowGroups}
           renderSettingsSlot={<HostSettings />}
           style={{ flex: 1, height: '100%' }}
         />

@@ -336,12 +336,8 @@
 }
 
 .os-trackbar::-webkit-scrollbar,
-.os-curve-strip::-webkit-scrollbar {
+.os-window-bar-windows::-webkit-scrollbar {
   display: none;
-}
-
-.os-curve-strip {
-  scrollbar-width: none;
 }
 
 .os-track-action:hover {
@@ -349,9 +345,8 @@
   color: var(--os-t-text, #bfc4ce);
 }
 
-.os-curve-add-preset:hover {
+.os-window-menu-item:hover {
   background: var(--os-t-control-fill, rgba(255, 255, 255, 0.08)) !important;
-  color: var(--os-t-text, #bfc4ce) !important;
 }
 
 @media (max-width: 960px) {

@@ -212,15 +212,36 @@ export default function Page() {
 - `voiceId` / `language`：变化时触发 `backend.prepareVoice`。
 - `renderConfig`：宿主自有渲染配置，原样透传给 `backend` 并参与默认指纹。
 - `renderSettingsSlot`：工具栏抽屉“渲染”分组的宿主自定义设置（声库/音色/步数等）。
-- `curvePresets`：宿主预置参数曲线描述（`id` / `label` / `min` / `max` / `value` / `color`），用于曲线 lane 的值域、默认值与快捷添加。
-- `pianoOverlays`：钢琴窗叠加层（`PianoOverlaySpec[]`），层不接收事件且自动裁剪到网格区。要把音高曲线叠加到音符区域，推荐宿主用默认配置传一条 `slot: 'under-notes'` 的 overlay 放到音符层之下（用 `ctx.xOf` / `ctx.yOf(midi) + ctx.rowHeight / 2` 换算折线）；`slot: 'over-notes'` 适合需要压在音符上方的实时草稿/手柄等。同时把音高数据独立于 `track.curves.curves` 存放（或不给 `'pitch'` 配 `curvePresets`），底部 CurveLane 就只会显示其他参数曲线。playground 的 `PitchOverlayLine` 即此用法示例。
+- `curvePresets`：宿主预置参数曲线描述（`id` / `label` / `min` / `max` / `value` / `color`）。所有预设都会成为可用曲线窗口（即便尚未写入 `track.curves`），并提供同名曲线窗口的默认 `label` / `min` / `max` / `color`；画笔首次写入不存在的曲线时会自动创建。
+- `pianoOverlays`：宿主自定义的非交互钢琴窗叠加层（`PianoOverlaySpec[]`：`id` / `slot` / `opacity?` / `render(ctx)`），层不接收事件且自动裁剪到网格区；`slot: 'under-notes'` 位于背景网格之上、音符之下，`slot: 'over-notes'` 位于音符之上，可选 `opacity`（0..1，默认 1）设置叠加层整体不透明度。适合纯绘制的参考线/背景标注层；音高曲线等需要编辑或切换主窗口的曲线叠加请使用 `curveWindows`。
+- `curveWindows`：额外接入或覆盖的曲线窗口描述（`CurveWindowSpec[]`），与当前人声轨 `track.curves.curves`、`curvePresets` 派生的曲线窗口合并（同 `id` 覆盖指定字段，其余字段沿用原值；新 `id` 追加）。关键字段：
+  - `id`：窗口唯一标识；`label` / `color` / `min` / `max`：展示名、颜色与值域（缺省取同名 preset，再回退 `0..1` 与主题色板）；
+  - `yAxis`：`'value'`（默认，按 `min..max` 映射网格高度）或 `'midi'`（叠加在钢琴窗上时按琴键行中心对齐）；
+  - `curveId`：绑定的 `track.curves.curves` 曲线 id（缺省等于 `id`），用于默认采样读取与画笔写入；
+  - `slot`：叠加在钢琴窗时位于音符之下（`'under-notes'`）还是之上（默认 `'over-notes'`）；
+  - `defaultOverlayOn`：未传 `windowGroups` 自动派生默认分组时，默认并入哪些窗口所在的分组（填窗口 `id`）；
+  - `readonly`：只读曲线，可显示但不接收画笔写入；
+  - `readValues(studio)`：自定义采样读取（返回 `{ stepTick, values }` 或 `null`，不填则读绑定的 `track.curves` 曲线）；
+  - `onPaintLine(points, studio)`：自定义画笔提交（松手一次调用，不填则写绑定的曲线并走内置撤销栈）；
+  - `render(ctx)`：自定义 Konva 绘制内容（不填则用内置折线/锚点渲染采样）。
+- `windowGroups`：窗口分组的下拉列表（`WindowGroup[]`：`id` / `label` / `windowIds` / `mainWindowId`）。`windowIds` 为分组包含的全部窗口 id（`PIANO_ROLL_WINDOW_ID` 或曲线窗口 id），`mainWindowId` 为主窗口——仅表示“当该分组被展示时默认提供信息（默认焦点）的窗口”；首项分组作为初始前台分组。未传时自动派生为“音符窗分组（含 `defaultOverlayOn` 曲线）+ 每个曲线窗口各一组”。
 - `restSplitSeconds`：断段休止阈值（秒），缺省 `0.2`。
 - `storagePrefix`：本地偏好键前缀（预渲染开关），缺省 `omni-score`。
 - `hostError`：宿主侧错误提示（与编辑器错误一起浮层显示）。
 
+### 窗口分组与焦点
+
+- 人声轨主画布以**窗口分组（`WindowGroup`）**为单位在前台展示；`mainWindowId` 只在分组被展示时决定默认提供信息（默认焦点）的窗口，不赋予持久的层级特权。
+- 分组已经在前台时，组内 `windowIds` 的全部窗口同时展示在同一画布上，**不区分主窗口和子窗口，只有焦点和非焦点**：没有任何单独的显隐开关，也不改变组成员。
+- `TrackBar` 与 `PianoOverview` 之间在人声轨下常驻 32px 高的窗口工具栏：最左边是分组菜单按钮（显示当前分组名），点击展开下拉列表切换前台分组（点击外部或 Esc 收起）。紧邻菜单按钮右侧平铺当前分组的全部窗口 chip（如旋律组为 `音符` `音高`，唱法组为 `能量` `气声`），点击 chip 将焦点切到对应窗口。主画布下方不再挂载底部参数 CurveLane。
+- 不透明度统一为：**焦点窗口内容层 0.95（95%），所有非焦点窗口内容层 0.4（40%）**（常量 `FOCUS_OPACITY` / `BLUR_OPACITY`，见 `src/react/window-layers.ts`）；背景网格、琴键、标尺、左侧值轴与播放头不参与淡化。
+- 画布左键画笔/编辑手势只作用于当前焦点窗口（焦点在曲线成员时通过手势接管避免误改音符；`readonly: true` 的曲线聚焦时不写入数据也不改音符）。
+- 画布宿主按分组构成选择：分组含音符窗口（`PIANO_ROLL_WINDOW_ID`）时由 `PianoRoll` 承载音符并将组内曲线成员叠加其上；纯曲线分组由 `CurveStage` 平级绘制组内全部曲线，左侧值轴范围与水平参考线跟随当前焦点曲线的 `min`/`max`。
+- 通过 `curveWindows[].render` 自绘 Konva 节点时，节点自身保持基准不透明度（不要预先乘 0.4/0.95），焦点/非焦点不透明度由外层统一施加。
+
 ### 全局预览区
 
-- `ScoreEditor` 在人声轨视图下始终显示 `PianoOverview`；内容按全曲范围固定缩略，并显示播放头。
+- `ScoreEditor` 在人声轨视图下始终显示 `PianoOverview`；内容按全曲范围固定缩略，并显示播放头。窗口工具栏位于其正上方，窗口分组切换时横向视口（`view.scrollX` / `view.pxPerTick`）与预览框保持同步。
 - 交互为纯横向导航：拖动视口框平移、拖动左右边缘缩放时间轴、点击框外定位；不改变纵向滚动或行高。滚轮横向平移，`Ctrl/⌘ + 滚轮` 以指针位置为锚点缩放。
 - 独立渲染 `<PianoOverview studio={studio} />` 时左侧留白默认为 0；如需与 `PianoRoll` 的 64px 键盘列对齐，可传 `gutterWidth={64}`。
 

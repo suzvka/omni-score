@@ -9,11 +9,14 @@ export { default as PianoRoll } from './PianoRoll';
 export { default as PianoOverview } from './PianoOverview';
 export type { PianoOverviewProps } from './PianoOverview';
 export { default as TrackBar } from './TrackBar';
-export { default as CurveLane } from './CurveLane';
+export { default as CurveStage } from './CurveStage';
+export type { CurveStageProps } from './CurveStage';
+export { default as WindowBar } from './WindowBar';
+export type { WindowBarProps, WindowBarItem } from './WindowBar';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
 export { useScoreEditor } from './use-score-editor';
 export { autoSnapDivision, AUTO_SNAP_MIN_PX } from './snap-grid';
-export { NOTE_RESIZE_ZONE_PX, canStartNoteResize } from './types';
+export { NOTE_RESIZE_ZONE_PX, canStartNoteResize, PIANO_ROLL_WINDOW_ID } from './types';
 export {
   DARK_THEME,
   LIGHT_THEME,
@@ -48,6 +51,10 @@ export type {
   UseScoreEditorOptions,
   ScoreEditorProps,
   CurvePreset,
+  WindowGroup,
+  CurveWindowSpec,
+  CurveWindowContext,
+  CurveValuePoint,
   PianoOverlayContext,
   PianoOverlaySpec,
   GesturePoint,

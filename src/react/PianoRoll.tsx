@@ -1183,7 +1183,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
               clipHeight={Math.max(0, gridH)}
             >
               {underOverlays.map((spec) => (
-                <Group key={spec.id} listening={false}>
+                <Group key={spec.id} listening={false} opacity={spec.opacity ?? 1}>
                   {spec.render(overlayContext)}
                 </Group>
               ))}
@@ -1191,7 +1191,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
           </Layer>
         )}
 
-        <Layer listening={!gestureActive}>
+        <Layer listening={!gestureActive} opacity={noteAlpha}>
           {notesShown.map((note) => {
             const selected = studio.selection.has(note.id);
             const muted = studio.dropped.has(note.id);
@@ -1203,7 +1203,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
             const fill = muted ? palette.mutedFill : pressed || selected ? palette.selectedFill : palette.fill;
             const stroke = unknown ? tokens.noteError : muted ? palette.mutedBorder : selected || pressed ? selectedNoteBorder : palette.border;
             const strokeWidth = unknown || selected || pressed ? 1.5 : 1;
-            const opacity = (muted ? 0.5 : 1) * noteAlpha;
+            const opacity = muted ? 0.5 : 1;
             visual.current.set(note.id, { start: note.start, length: note.length, midi: note.midi, fill, opacity, stroke, strokeWidth });
             return (
               <AnimatedNote
@@ -1309,7 +1309,7 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
               clipHeight={Math.max(0, gridH)}
             >
               {overOverlays.map((spec) => (
-                <Group key={spec.id} listening={false}>
+                <Group key={spec.id} listening={false} opacity={spec.opacity ?? 1}>
                   {spec.render(overlayContext)}
                 </Group>
               ))}
