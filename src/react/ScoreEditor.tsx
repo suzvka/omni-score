@@ -25,6 +25,7 @@ import {
   createWindowGroupState,
   effectiveFocusWindowId,
   focusWindow,
+  resolveCurveVisibleIntervals,
   resolveCurveWindows,
   resolveWindowGroups,
   selectWindowGroup,
@@ -84,6 +85,7 @@ function makeOverlayCurveContext(spec: ResolvedCurveWindow, pctx: PianoOverlayCo
     viewportTicks: pctx.viewportTicks,
     focused,
     studio: pctx.studio,
+    visibleIntervals: resolveCurveVisibleIntervals(spec.visibility, pctx.studio),
   };
 }
 

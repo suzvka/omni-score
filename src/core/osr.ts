@@ -190,6 +190,25 @@ function normalizeNote(raw: unknown, path: string, seen: Set<string>): StudioNot
   } as StudioNote;
 }
 
+function normalizePhonemeSequences(raw: unknown, path: string): Record<string, number[]> {
+  const source = readObject(raw, path);
+  const out: Record<string, number[]> = {};
+  for (const [key, value] of Object.entries(source)) {
+    const entryPath = `${path}[${JSON.stringify(key)}]`;
+    if (!Array.isArray(value) || value.length < 2) {
+      fail(entryPath, 'must be an array of at least 2 numbers');
+    }
+    const positions = value.map((item, index) => readFinite(item, `${entryPath}[${index}]`));
+    for (let i = 1; i < positions.length; i += 1) {
+      if (positions[i]! - positions[i - 1]! < 1e-4) {
+        fail(entryPath, 'positions must be strictly increasing with adjacent difference >= 1e-4');
+      }
+    }
+    out[key] = positions;
+  }
+  return out;
+}
+
 function normalizeVocalTrack(
   source: JsonObject,
   path: string,
@@ -202,6 +221,9 @@ function normalizeVocalTrack(
   const seenNotes = new Set<string>();
   const notes = source.notes.map((note, index) => normalizeNote(note, `${path}.notes[${index}]`, seenNotes));
   const curves = normalizeCurves(source.curves, `${path}.curves`, ticksPerBeat);
+  const phonemeSequences = source.phonemeSequences === undefined
+    ? undefined
+    : normalizePhonemeSequences(source.phonemeSequences, `${path}.phonemeSequences`);
   return {
     ...source,
     id,
@@ -210,6 +232,7 @@ function normalizeVocalTrack(
     ...(language !== undefined ? { language } : {}),
     notes,
     curves,
+    ...(phonemeSequences !== undefined ? { phonemeSequences } : {}),
   } as VocalTrack;
 }
 

@@ -8,6 +8,9 @@
 import type { CSSProperties, ReactNode } from 'react';
 import type { PhonemeAutomationLayer, PhonemeUserLayer, Segment, StudioDoc, SyllableSpec } from '../core/types';
 import type { SegmentPayload, SyllableResolver } from '../core/segment';
+import type { TickInterval } from '../core/edge-padding';
+
+export type { TickInterval };
 import type { Studio } from './use-score-editor';
 import type { EditorThemeMode } from './theme';
 
@@ -59,7 +62,15 @@ export interface CurveWindowContext {
   viewportTicks: { from: number; to: number };
   focused: boolean;
   studio: Studio;
+  /** 时间轴可见区间（tick）：null = 常显；数组 = 仅在这些区间显示（默认折线已应用，自定义 render 可自行消费）。 */
+  visibleIntervals: readonly TickInterval[] | null;
 }
+
+/** 子窗口基于时间轴的显示/隐藏策略：返回「要显示」的区间集合；未设置策略 = 常显。 */
+export type CurveVisibilityPolicy =
+  | { type: 'sounding' }
+  | { type: 'intervals'; intervals: readonly TickInterval[] }
+  | ((ctx: { studio: Studio; soundingIntervals: readonly TickInterval[] }) => readonly TickInterval[]);
 
 /**
  * 曲线窗口描述：既可作为独立主窗口占满主画布，也可作为子窗口叠加在其他主窗口上。
@@ -85,6 +96,8 @@ export interface CurveWindowSpec {
   slot?: 'under-notes' | 'over-notes';
   /** 只读曲线：仍可作主窗口或子窗口显示，但不接收画笔写入。 */
   readonly?: boolean;
+  /** 基于时间轴的显示/隐藏策略（缺省常显；默认折线在区间外断开并按边界插值收口，只影响显示不改数据）。 */
+  visibility?: CurveVisibilityPolicy;
   /** 自定义采样读取（不填则读取绑定的 track.curves 曲线）。 */
   readValues?: (studio: Studio) => { stepTick: number; values: Array<number | null> } | null;
   /** 自定义画笔提交（松手一次调用；不填则写绑定的 track.curves 曲线，走内置撤销栈）。 */

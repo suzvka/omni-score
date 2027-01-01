@@ -9,8 +9,9 @@
  * 波形若保留头边距以容纳拍点前声母，宿主用 SegmentRenderResult.offsetSec = -headPadSeconds 标出起点偏移。
  */
 import { PADDING_BASE, REST_PHONEME, type TimelineNote } from './types';
+import { secToTick } from './timeline';
 import { HEAD_BOUNDARY_KEY, MIN_PHONEME_SEC, NEXT_BOUNDARY_KEY, type PhonemeBoundaryView, type SegmentPhonemePlanResult } from './phonemes';
-import { mergeShortRestUnits, phonemeBlocks, type GroupView, type PhonemeBlock } from './segment';
+import { mergeShortRestUnits, phonemeBlocks, validSequencePositions, type GroupView, type PhonemeBlock } from './segment';
 
 /**
  * 段首尾各补一个 SP 休止音符（各自独立成组）。
@@ -91,6 +92,46 @@ export function isPhrasePauseToken(token: string): boolean {
   return name === REST_PHONEME || name === 'AP';
 }
 
+/** 时间轴上的半开 tick 区间 [from, to)。 */
+export interface TickInterval {
+  from: number;
+  to: number;
+}
+
+/**
+ * 从音素块序列实时派生「发声位置」：被非休止且非 SP/AP（含 lang/ 前缀）音素块覆盖的 tick 区间。
+ * 区间换算与钢琴窗音素块同一基准（segment.startTick + secToTick 相对秒）；相邻/重叠区间合并。
+ */
+export function soundingTickIntervalsFromSegments(
+  segments: ReadonlyArray<{
+    startTick: number;
+    blocks: ReadonlyArray<{ token: string; startSec: number; durSec: number; rest: boolean }>;
+  }>,
+  tempo: number,
+  ticksPerBeat: number,
+): TickInterval[] {
+  const raw: TickInterval[] = [];
+  for (const segment of segments) {
+    for (const block of segment.blocks) {
+      if (block.rest || block.durSec <= 0 || isPhrasePauseToken(block.token)) continue;
+      const from = segment.startTick + secToTick(block.startSec, tempo, ticksPerBeat);
+      const to = segment.startTick + secToTick(block.startSec + block.durSec, tempo, ticksPerBeat);
+      if (Number.isFinite(from) && Number.isFinite(to) && to - from > 1e-6) raw.push({ from, to });
+    }
+  }
+  raw.sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged: TickInterval[] = [];
+  for (const item of raw) {
+    const last = merged[merged.length - 1];
+    if (last && item.from <= last.to + 1e-6) {
+      if (item.to > last.to) last.to = item.to;
+    } else {
+      merged.push({ from: item.from, to: item.to });
+    }
+  }
+  return merged;
+}
+
 /**
  * DS 元音边界判定：韵母、SP、AP 开新词；声母并入前一词。
  * 语言优先取 token 的 `lang/` 前缀，缺省回退 fallbackLanguage（默认 zh）。
@@ -150,6 +191,8 @@ export interface PhrasePhonemePayloadView {
   userOffsets?: readonly (Record<string, number> | undefined)[];
   headPadSeconds?: number;
   tailPadSeconds?: number;
+  /** 未垫音素序列 N+1 个相对段起点秒位置（最高权限真相源）。 */
+  sequencePositions?: readonly number[];
 }
 
 export interface BuildPhrasePhonemeLayoutOptions {
@@ -167,6 +210,10 @@ export interface BuildPhrasePhonemeLayoutOptions {
    * 缺省 false；UI 音素条（phrasePhonemeLane / phrasePhonemeBlocks）始终按未合并视图构建，忽略此项。
    */
   mergeShortRests?: boolean;
+  /** 首未垫音素左缘可拖下限（段相对秒，来自相邻序列末边界，由 lane 视图使用）。 */
+  headMinPositionSec?: number;
+  /** 末未垫音素右缘可拖上限（段相对秒，来自相邻序列首边界，由 lane 视图使用）。 */
+  tailMaxPositionSec?: number;
 }
 
 /**
@@ -206,6 +253,10 @@ export interface PhrasePhonemeLayout {
   phonemeDurations: number[];
   /** 未垫音素间的共享边界（段体相对秒，positionSec = 未垫块 i+1 起点）。 */
   boundaries: PhraseUnpaddedBoundary[];
+  /** 首未垫音素左边缘边界（与头垫 SP 之间；无头垫 SP 或不可挂载体时 locked）。positionSec 段体相对秒。 */
+  headBoundary: PhraseUnpaddedBoundary;
+  /** 末未垫音素右边缘边界（与尾垫 SP 之间；无尾垫 SP 或不可挂载体时 locked）。 */
+  tailBoundary: PhraseUnpaddedBoundary;
 }
 
 export function buildPhrasePhonemeLayout(
@@ -396,48 +447,45 @@ export function buildPhrasePhonemeLayout(
   }
   const posAfterPaddedToken = (index: number): number => (index < 0 ? -headPad : -headPad + baseCum[index]!);
 
-  // 每个未垫边界 i 对应垫片后边界 p = i + headCount；优先挂左侧非休止单元（内部键 / 'next'），
-  // 休止块右侧的入口边界挂右侧非休止单元的 'head' 键，避免给休止音符写 syllable。
-  const ownerUnitOf: Array<number | undefined> = new Array<number | undefined>(boundaryCount).fill(undefined);
-  const keyOf: string[] = new Array<string>(boundaryCount).fill('');
+  // 每个未垫边界 i 对应垫片后 token 位置 p = i + headCount；优先挂左侧可作载体的实音单元
+  // （同单元内部用局部下标键，跨单元用 'next'），左侧不可用时挂右侧实音单元的 'head' 键，
+  // 两侧均不可作载体（如相邻休止之间）时才 locked。
+  const paddedTokenUnitIdx: number[] = [];
+  units.forEach((unit, ui) => {
+    unit.tokens.forEach(() => paddedTokenUnitIdx.push(ui));
+  });
+  const realNoteIds = new Set(segmentNotes.filter((note) => !note.synthetic).map((note) => note.id));
+  const isEligibleOwner = (ui: number | undefined): boolean => {
+    if (ui === undefined) return false;
+    const unit = units[ui];
+    if (!unit || unit.rest || unit.unitIndex < 0) return false;
+    const cid = payload.members[unit.unitIndex]?.[0];
+    return typeof cid === 'string' && cid.length > 0 && realNoteIds.has(cid);
+  };
   const unitSecondsOf = units.map((unit, ui) => {
     const from = unit.firstNoteIndex;
     const to = units[ui + 1]?.firstNoteIndex ?? padded.length;
     return padded.slice(from, to).reduce((sum, note) => sum + note.durSec, 0);
   });
-  units.forEach((unit, ui) => {
-    if (unit.unitIndex < 0 || unit.rest) return;
-    const start = unitTokenStart[ui]!;
-    for (let k = 0; k < unit.tokens.length - 1; k += 1) {
-      const i = start + k - headCount;
-      if (i >= 0 && i < boundaryCount) {
-        ownerUnitOf[i] = ui;
-        keyOf[i] = String(k);
-      }
-    }
-    const nextI = start + unit.tokens.length - 1 - headCount;
-    if (nextI >= 0 && nextI < boundaryCount) {
-      ownerUnitOf[nextI] = ui;
-      keyOf[nextI] = NEXT_BOUNDARY_KEY;
-    }
-  });
-  units.forEach((unit, ui) => {
-    if (unit.unitIndex < 0 || unit.rest) return;
-    const headI = unitTokenStart[ui]! - 1 - headCount;
-    if (headI >= 0 && headI < boundaryCount && ownerUnitOf[headI] === undefined) {
-      ownerUnitOf[headI] = ui;
-      keyOf[headI] = HEAD_BOUNDARY_KEY;
-    }
-  });
 
   const boundaries: PhraseUnpaddedBoundary[] = [];
   for (let i = 0; i < boundaryCount; i += 1) {
-    const ui = ownerUnitOf[i];
-    const basePositionSec = posAfterPaddedToken(i + headCount);
-    const unit = ui !== undefined ? units[ui]! : undefined;
+    const pLeft = i + headCount;
+    const luIdx = paddedTokenUnitIdx[pLeft];
+    const ruIdx = paddedTokenUnitIdx[pLeft + 1];
+    const basePositionSec = posAfterPaddedToken(pLeft);
+    let ui: number | undefined;
+    let key = '';
+    if (isEligibleOwner(luIdx)) {
+      ui = luIdx!;
+      key = ruIdx === ui ? String(pLeft - unitTokenStart[ui]!) : NEXT_BOUNDARY_KEY;
+    } else if (ruIdx !== luIdx && isEligibleOwner(ruIdx)) {
+      ui = ruIdx!;
+      key = HEAD_BOUNDARY_KEY;
+    }
+    const unit = ui !== undefined ? units[ui] : undefined;
     const carrierId = unit && unit.unitIndex >= 0 ? payload.members[unit.unitIndex]?.[0] ?? null : null;
-    const refSeconds = ui !== undefined ? unitSecondsOf[ui]! : 0;
-    if (!unit || carrierId === null || !(refSeconds > 0)) {
+    if (ui === undefined || !unit || !carrierId) {
       boundaries.push({
         ownerCarrierId: null, key: '', refSeconds: 0, offsetRatio: 0,
         basePositionSec, positionSec: basePositionSec, minDurationSec: 0,
@@ -445,7 +493,7 @@ export function buildPhrasePhonemeLayout(
       });
       continue;
     }
-    const key = keyOf[i]!;
+    const refSeconds = unitSecondsOf[ui]!;
     const rawRatio = payload.userOffsets?.[unit.unitIndex]?.[key] ?? 0;
     const ratio = Number.isFinite(rawRatio) ? rawRatio : 0;
     boundaries.push({
@@ -455,59 +503,193 @@ export function buildPhrasePhonemeLayout(
     });
   }
 
-  // 相邻锁定边界之间的连通块做左到右最小音素走廊投影，用户偏移只在该连通块内转移时长。
-  let index = 0;
-  while (index < boundaryCount) {
-    if (boundaries[index]!.locked) {
-      index += 1;
-      continue;
+  // 首尾边缘边界（与头/尾垫 SP 的分界）：pb 为「padded token pb 之后的边界」。
+  // 首未垫单元的 'head' 与末未垫单元的 'next' 均不与内部未垫边界键冲突。
+  const headPb = headCount - 1;
+  const tailPb = headCount + boundaryCount;
+  const makeEdgeEntry = (pb: number, lu: number | undefined, key: string): PhraseUnpaddedBoundary => {
+    const basePositionSec = posAfterPaddedToken(pb);
+    const unit = isEligibleOwner(lu) ? units[lu!] : undefined;
+    const carrierId = unit && unit.unitIndex >= 0 ? payload.members[unit.unitIndex]?.[0] ?? null : null;
+    if (!unit || !carrierId) {
+      return {
+        ownerCarrierId: null, key: '', refSeconds: 0, offsetRatio: 0,
+        basePositionSec, positionSec: basePositionSec, minDurationSec: 0,
+        minPositionSec: basePositionSec, maxPositionSec: basePositionSec, locked: true,
+      };
     }
-    let end = index;
-    while (end < boundaryCount && !boundaries[end]!.locked) end += 1;
-    const bStart = index;
-    const bEnd = end - 1;
-    const bCount = bEnd - bStart + 1;
-    const leftAnchor = posAfterPaddedToken(bStart + headCount - 1);
-    const rightAnchor = posAfterPaddedToken(bEnd + 1 + headCount);
-    const runSeconds = Math.max(0, rightAnchor - leftAnchor);
-    const minDur = Math.min(MIN_PHONEME_SEC, runSeconds / (bCount + 1));
+    const rawRatio = payload.userOffsets?.[unit.unitIndex]?.[key] ?? 0;
+    const ratio = Number.isFinite(rawRatio) ? rawRatio : 0;
+    return {
+      ownerCarrierId: carrierId, key, refSeconds: unitSecondsOf[lu!]!, offsetRatio: ratio,
+      basePositionSec, positionSec: basePositionSec, minDurationSec: 0,
+      minPositionSec: basePositionSec, maxPositionSec: basePositionSec, locked: false,
+    };
+  };
+  const headEntry = makeEdgeEntry(headPb, headCount > 0 ? paddedTokenUnitIdx[headCount] : undefined, HEAD_BOUNDARY_KEY);
+  const tailEntry = makeEdgeEntry(
+    tailPb,
+    tailCount > 0 && unpaddedCount > 0 ? paddedTokenUnitIdx[headCount + unpaddedCount - 1] : undefined,
+    NEXT_BOUNDARY_KEY,
+  );
 
-    const projected: number[] = [];
-    const desiredAll: number[] = [];
-    let prev = leftAnchor;
-    for (let b = 0; b < bCount; b += 1) {
-      const entry = boundaries[bStart + b]!;
-      const desired = entry.basePositionSec + entry.offsetRatio * entry.refSeconds;
-      desiredAll.push(desired);
-      const lowerBound = prev + minDur;
-      const upperBound = leftAnchor + runSeconds - (bCount - 1 - b) * minDur;
-      const pos = Math.min(Math.max(desired, lowerBound), Math.max(lowerBound, upperBound));
-      projected.push(pos);
-      prev = pos;
-    }
+  // 相邻锁定边界之间的连通块（含首尾边缘）做左到右最小音素走廊投影，用户偏移只在该连通块内转移时长。
+  const allItems: Array<{ pb: number; entry: PhraseUnpaddedBoundary }> = [
+    { pb: headPb, entry: headEntry },
+    ...boundaries.map((entry, i) => ({ pb: headCount + i, entry })),
+    { pb: tailPb, entry: tailEntry },
+  ];
+  if (!validSequencePositions(payload.sequencePositions, unpaddedCount)) {
+    let index = 0;
+    while (index < allItems.length) {
+      if (allItems[index]!.entry.locked) {
+        index += 1;
+        continue;
+      }
+      let end = index;
+      while (end < allItems.length && !allItems[end]!.entry.locked) end += 1;
+      const m = end - index;
+      const firstPb = allItems[index]!.pb;
+      const lastPb = allItems[end - 1]!.pb;
+      const leftAnchor = posAfterPaddedToken(firstPb - 1);
+      const rightAnchor = posAfterPaddedToken(lastPb + 1);
+      const runSeconds = Math.max(0, rightAnchor - leftAnchor);
+      const minDur = Math.min(MIN_PHONEME_SEC, runSeconds / (m + 1));
 
-    for (let b = 0; b < bCount; b += 1) {
-      const entry = boundaries[bStart + b]!;
-      const prevPos = b > 0 ? projected[b - 1]! : leftAnchor;
-      const nextPos = b + 1 < bCount ? projected[b + 1]! : leftAnchor + runSeconds;
-      const rawMin = prevPos + minDur;
-      const rawMax = Math.max(rawMin, nextPos - minDur);
-      // 下一边界若被左邻顶起，避免拖当前边界连带释放它：该情形钉在当前点。
-      const nextDesired = b + 1 < bCount ? desiredAll[b + 1]! : nextPos;
-      const pos = projected[b]!;
-      const minPositionSec = nextDesired < nextPos - 1e-9 ? pos : rawMin;
-      const maxPositionSec = nextDesired < nextPos - 1e-9 ? pos : Math.max(minPositionSec, rawMax);
-      entry.positionSec = pos;
-      entry.minDurationSec = minDur;
-      entry.minPositionSec = minPositionSec;
-      entry.maxPositionSec = maxPositionSec;
-    }
+      const projected: number[] = [];
+      let prev = leftAnchor;
+      for (let k = 0; k < m; k += 1) {
+        const entry = allItems[index + k]!.entry;
+        const desired = entry.basePositionSec + entry.offsetRatio * entry.refSeconds;
+        const lowerBound = prev + minDur;
+        const upperBound = leftAnchor + runSeconds - (m - 1 - k) * minDur;
+        const pos = Math.min(Math.max(desired, lowerBound), Math.max(lowerBound, upperBound));
+        projected.push(pos);
+        prev = pos;
+      }
 
-    const points = [leftAnchor, ...projected, leftAnchor + runSeconds];
-    for (let t = 0; t <= bCount; t += 1) {
-      phonemeDurations[bStart + headCount + t] = Math.max(0, points[t + 1]! - points[t]!);
+      for (let k = 0; k < m; k += 1) {
+        const entry = allItems[index + k]!.entry;
+        const prevPos = k > 0 ? projected[k - 1]! : leftAnchor;
+        const nextPos = k + 1 < m ? projected[k + 1]! : leftAnchor + runSeconds;
+        const minPositionSec = prevPos + minDur;
+        const maxPositionSec = Math.max(minPositionSec, nextPos - minDur);
+        entry.positionSec = projected[k]!;
+        entry.minDurationSec = minDur;
+        entry.minPositionSec = minPositionSec;
+        entry.maxPositionSec = maxPositionSec;
+      }
+
+      const points = [leftAnchor, ...projected, leftAnchor + runSeconds];
+      for (let t = 0; t <= m; t += 1) {
+        phonemeDurations[firstPb + t] = Math.max(0, points[t + 1]! - points[t]!);
+      }
+      index = end;
     }
-    index = end;
+  }
+
+  if (validSequencePositions(payload.sequencePositions, unpaddedCount)) {
+    const pos = payload.sequencePositions;
+    const n = unpaddedCount;
+    const ud: number[] = [];
+    for (let i = 0; i < n; i += 1) ud.push(pos[i + 1]! - pos[i]!);
+    const totalUd = pos[n]! - pos[0]!;
+
+    // 头垫 DS token 预算与对外报告的头垫秒分离：保证 -headPadReport + headTokenDur = pos[0] 且 headPadReport >= 0.01
+    let headTokenDur = 0;
+    let headPadReport = 0;
+    if (headCount === 1) {
+      headTokenDur = Math.max(headRequest, 0.01);
+      headPadReport = headTokenDur - pos[0]!;
+      if (headPadReport < 0.01) {
+        headTokenDur = pos[0]! + Math.max(0.05, 0.01);
+        headPadReport = headTokenDur - pos[0]!;
+      }
+    }
+    const tailTokenDur = tailCount === 1 ? Math.max(tailRequest, 0.01) : 0;
+
+    const fullDurations = [
+      ...(headCount === 1 ? [headTokenDur] : []),
+      ...ud,
+      ...(tailCount === 1 ? [tailTokenDur] : []),
+    ];
+
+    // 未垫 notes 按原 duration 比例缩放到 totalUd（原和 <= 0 时均分），浮点残差补到最后一个未垫 note
+    const bodyNoteCount = Math.max(0, padded.length - headCount - tailCount);
+    const origBodyDurs = padded.slice(headCount, headCount + bodyNoteCount).map((note) => note.durSec);
+    const origSum = origBodyDurs.reduce((sum, value) => sum + value, 0);
+    const bodyDurs: number[] = [];
+    let assignedBody = 0;
+    for (let i = 0; i < bodyNoteCount; i += 1) {
+      if (i === bodyNoteCount - 1) {
+        bodyDurs.push(Math.max(0, totalUd - assignedBody));
+      } else {
+        const share = origSum > 0 ? (origBodyDurs[i]! / origSum) * totalUd : totalUd / Math.max(1, bodyNoteCount);
+        const value = Math.max(0, share);
+        bodyDurs.push(value);
+        assignedBody += value;
+      }
+    }
+    const layoutNotes = padded.map((note, index) => {
+      if (headCount === 1 && index === 0) return { midi: note.midi, duration: headTokenDur, rest: note.rest };
+      if (tailCount === 1 && index === padded.length - 1) return { midi: note.midi, duration: tailTokenDur, rest: note.rest };
+      return { midi: note.midi, duration: bodyDurs[index - headCount] ?? note.durSec, rest: note.rest };
+    });
+
+    const explicitBoundaries: PhraseUnpaddedBoundary[] = [];
+    for (let i = 0; i < n - 1; i += 1) {
+      const k = i + 1;
+      const positionSec = pos[k]!;
+      const minDur = Math.min(MIN_PHONEME_SEC, pos[k]! - pos[k - 1]!, pos[k + 1]! - pos[k]!);
+      explicitBoundaries.push({
+        ownerCarrierId: boundaries[i]?.ownerCarrierId ?? null,
+        key: boundaries[i]?.key || NEXT_BOUNDARY_KEY,
+        refSeconds: 1,
+        offsetRatio: 0,
+        basePositionSec: positionSec,
+        positionSec,
+        minDurationSec: minDur,
+        minPositionSec: Math.min(positionSec, pos[k - 1]! + minDur),
+        maxPositionSec: Math.max(positionSec, pos[k + 1]! - minDur),
+        locked: false,
+      });
+    }
+    const headMinDur = Math.min(MIN_PHONEME_SEC, ud[0]!);
+    const tailMinDur = Math.min(MIN_PHONEME_SEC, ud[n - 1]!);
+    const explicitHead: PhraseUnpaddedBoundary = {
+      ...headEntry,
+      refSeconds: 1,
+      offsetRatio: 0,
+      basePositionSec: pos[0]!,
+      positionSec: pos[0]!,
+      minDurationSec: headMinDur,
+      minPositionSec: Math.min(pos[0]!, pos[0]! - headMinDur),
+      maxPositionSec: Math.max(pos[0]!, pos[1]! - headMinDur),
+      locked: false,
+    };
+    const explicitTail: PhraseUnpaddedBoundary = {
+      ...tailEntry,
+      refSeconds: 1,
+      offsetRatio: 0,
+      basePositionSec: pos[n]!,
+      positionSec: pos[n]!,
+      minDurationSec: tailMinDur,
+      minPositionSec: Math.min(pos[n]!, pos[n - 1]! + tailMinDur),
+      maxPositionSec: Math.max(pos[n]!, pos[n]! + tailMinDur),
+      locked: false,
+    };
+
+    return {
+      headPadSeconds: headCount === 1 ? headPadReport : 0,
+      tailPadSeconds: tailCount === 1 ? tailTokenDur : 0,
+      notes: layoutNotes,
+      phonemes,
+      groups,
+      phonemeDurations: fullDurations,
+      boundaries: explicitBoundaries,
+      headBoundary: explicitHead,
+      tailBoundary: explicitTail,
+    };
   }
 
   return {
@@ -518,6 +700,8 @@ export function buildPhrasePhonemeLayout(
     groups,
     phonemeDurations,
     boundaries,
+    headBoundary: headEntry,
+    tailBoundary: tailEntry,
   };
 }
 
@@ -541,6 +725,14 @@ export function phrasePhonemeBlocks(
     layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
   } catch {
     return base;
+  }
+  if (validSequencePositions(payload.sequencePositions, base.length)) {
+    const pos = payload.sequencePositions;
+    return base.map((block, index) => ({
+      ...block,
+      startSec: pos[index]!,
+      durSec: pos[index + 1]! - pos[index]!,
+    }));
   }
   const headCount = layout.headPadSeconds > 0 ? 1 : 0;
   const tailCount = layout.tailPadSeconds > 0 ? 1 : 0;
@@ -566,33 +758,108 @@ function buildPhraseLane(
   groups: readonly GroupView[],
   segmentNotes: readonly TimelineNote[],
   payload: PhrasePhonemePayloadView,
-  plan: SegmentPhonemePlanResult,
+  _plan: SegmentPhonemePlanResult,
   options: BuildPhrasePhonemeLayoutOptions,
 ): PhrasePhonemeLane {
   const blocks = phrasePhonemeBlocks(groups, segmentNotes, payload, options);
-  let layout: PhrasePhonemeLayout;
+  let layout: PhrasePhonemeLayout | undefined;
   try {
     layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
   } catch {
-    return { blocks, boundaries: plan.boundaries };
+    layout = undefined;
   }
-  if (
-    layout.boundaries.length !== Math.max(0, blocks.length - 1)
-    || blocks.length !== plan.effective.length
-  ) {
-    return { blocks, boundaries: plan.boundaries };
+  if (blocks.length === 0) {
+    const emptyEdge: PhonemeBoundaryView = {
+      ownerCarrierId: null, key: NEXT_BOUNDARY_KEY, phonemeIndex: -1,
+      basePositionSec: 0, positionSec: 0, refSeconds: 1, offsetRatio: 0, minDurationSec: 0,
+      minPositionSec: -30, maxPositionSec: 30, locked: false,
+    };
+    return {
+      blocks,
+      boundaries: [],
+      headBoundary: emptyEdge,
+      tailBoundary: { ...emptyEdge, phonemeIndex: 0 },
+    };
   }
-  const boundaries: PhonemeBoundaryView[] = layout.boundaries.map((b, i): PhonemeBoundaryView => ({
-    ...b,
-    phonemeIndex: i,
-    positionSec: blocks[i + 1]!.startSec,
-  }));
-  return { blocks, boundaries };
+
+  const n = blocks.length;
+  const bp: number[] = blocks.map((block) => block.startSec);
+  const lastBlock = blocks[n - 1]!;
+  bp.push(lastBlock.startSec + lastBlock.durSec);
+
+  const internalSource = (index: number): PhraseUnpaddedBoundary | undefined => (
+    layout && layout.boundaries.length === n - 1 ? layout.boundaries[index] : undefined
+  );
+  const boundaries: PhonemeBoundaryView[] = [];
+  for (let k = 1; k <= n - 1; k += 1) {
+    const positionSec = bp[k]!;
+    let minDurK = Math.max(1e-4, Math.min(0.01, bp[k]! - bp[k - 1]!, bp[k + 1]! - bp[k]!));
+    if (bp[k - 1]! + minDurK > positionSec || bp[k + 1]! - minDurK < positionSec) {
+      minDurK = Math.min(bp[k]! - bp[k - 1]!, bp[k + 1]! - bp[k]!) * 0.5;
+    }
+    const minPositionSec = Math.min(positionSec, bp[k - 1]! + minDurK);
+    const maxPositionSec = Math.max(positionSec, bp[k + 1]! - minDurK);
+    const src = internalSource(k - 1);
+    boundaries.push({
+      ownerCarrierId: src?.ownerCarrierId ?? null,
+      key: src?.key || NEXT_BOUNDARY_KEY,
+      phonemeIndex: k - 1,
+      basePositionSec: src?.basePositionSec ?? positionSec,
+      positionSec,
+      refSeconds: src && src.refSeconds > 0 ? src.refSeconds : 1,
+      offsetRatio: src?.offsetRatio ?? 0,
+      minDurationSec: minDurK,
+      minPositionSec,
+      maxPositionSec,
+      locked: false,
+    });
+  }
+
+  const headSrc = layout?.headBoundary;
+  const headPos = bp[0]!;
+  const headMinDur = Math.max(1e-4, Math.min(0.01, bp[1]! - bp[0]!));
+  const headMin = options.headMinPositionSec !== undefined ? Math.min(options.headMinPositionSec, headPos) : headPos - 30;
+  const headBoundary: PhonemeBoundaryView = {
+    ownerCarrierId: headSrc?.ownerCarrierId ?? null,
+    key: headSrc?.key || HEAD_BOUNDARY_KEY,
+    phonemeIndex: -1,
+    basePositionSec: headSrc?.basePositionSec ?? headPos,
+    positionSec: headPos,
+    refSeconds: headSrc && headSrc.refSeconds > 0 ? headSrc.refSeconds : 1,
+    offsetRatio: headSrc?.offsetRatio ?? 0,
+    minDurationSec: headMinDur,
+    minPositionSec: headMin,
+    maxPositionSec: Math.max(headMin, bp[1]! - headMinDur, headPos),
+    locked: false,
+  };
+
+  const tailSrc = layout?.tailBoundary;
+  const tailPos = bp[n]!;
+  const tailMinDur = Math.max(1e-4, Math.min(0.01, bp[n]! - bp[n - 1]!));
+  const tailMin = Math.min(tailPos, bp[n - 1]! + tailMinDur);
+  const tailMaxRaw = options.tailMaxPositionSec !== undefined ? Math.max(options.tailMaxPositionSec, tailPos) : tailPos + 30;
+  const tailBoundary: PhonemeBoundaryView = {
+    ownerCarrierId: tailSrc?.ownerCarrierId ?? null,
+    key: tailSrc?.key || NEXT_BOUNDARY_KEY,
+    phonemeIndex: Math.max(0, n - 1),
+    basePositionSec: tailSrc?.basePositionSec ?? tailPos,
+    positionSec: tailPos,
+    refSeconds: tailSrc && tailSrc.refSeconds > 0 ? tailSrc.refSeconds : 1,
+    offsetRatio: tailSrc?.offsetRatio ?? 0,
+    minDurationSec: tailMinDur,
+    minPositionSec: tailMin,
+    maxPositionSec: Math.max(tailMin, tailMaxRaw, tailPos),
+    locked: false,
+  };
+
+  return { blocks, boundaries, headBoundary, tailBoundary };
 }
 
 export interface PhrasePhonemeLane {
   blocks: PhonemeBlock[];
   boundaries: PhonemeBoundaryView[];
+  headBoundary: PhonemeBoundaryView;
+  tailBoundary: PhonemeBoundaryView;
 }
 
 /** 钢琴窗默认音素条与其可拖边界（与 phrasePhonemeBlocks 同源，位置与 blocks 严格对齐）。 */
@@ -603,8 +870,8 @@ export function phrasePhonemeLane(
   plan: SegmentPhonemePlanResult,
   options: BuildPhrasePhonemeLayoutOptions = {},
 ): PhrasePhonemeLane {
-  const { blocks, boundaries } = buildPhraseLane(groups, segmentNotes, payload, plan, options);
-  return { blocks, boundaries };
+  const { blocks, boundaries, headBoundary, tailBoundary } = buildPhraseLane(groups, segmentNotes, payload, plan, options);
+  return { blocks, boundaries, headBoundary, tailBoundary };
 }
 
 /**
@@ -632,6 +899,69 @@ export function planPhraseBoundaryOffset(
     key: view.key,
     offsetRatio: Math.abs(ratio) < 1e-12 ? null : ratio,
   };
+}
+
+/**
+ * 把完整的未垫边界目标位置（段体相对秒，索引与 boundaries 一致）换算成用户层偏移批量编辑。
+ * 非有限或缺省目标回退该边界当前位置；目标夹在 [minPositionSec, maxPositionSec]。
+ * 对单边界在合法区间内移动或全量传回当前位置的场景，写回后重跑 phrasePhonemeLane 位置与目标一致，
+ * 且未被改动的边界保持不动（单调投影不动点）。
+ */
+export function planPhraseBoundaryPositions(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  plan: SegmentPhonemePlanResult,
+  targetPositionsSec: readonly number[],
+  options: BuildPhrasePhonemeLayoutOptions = {},
+): Array<{ carrierId: string; key: string; offsetRatio: number | null }> {
+  return planPhraseAllBoundaryPositions(groups, segmentNotes, payload, plan, { positions: targetPositionsSec }, options);
+}
+
+export interface PhraseBoundaryPositionTargets {
+  /** 首音素左边缘目标位置（段内相对秒）；缺省/非有限保持当前。 */
+  head?: number;
+  /** 末音素右边缘目标位置（段内相对秒）；缺省/非有限保持当前。 */
+  tail?: number;
+  /** 内部未垫边界目标位置（与 boundaries 对齐；缺省/某项非有限保持当前）。 */
+  positions?: readonly number[];
+}
+
+/**
+ * 首尾边缘 + 内部边界的整段不动点批量偏移换算：所有未指定目标保持当前位置，指定目标夹在各自 [min, max]，
+ * 一次提交后重跑 phrasePhonemeLane 的首/中/尾位置与目标一致（单边界或全量传回当前位置时不动其余块）。
+ */
+export function planPhraseAllBoundaryPositions(
+  groups: readonly GroupView[],
+  segmentNotes: readonly TimelineNote[],
+  payload: PhrasePhonemePayloadView,
+  plan: SegmentPhonemePlanResult,
+  target: PhraseBoundaryPositionTargets,
+  options: BuildPhrasePhonemeLayoutOptions = {},
+): Array<{ carrierId: string; key: string; offsetRatio: number | null }> {
+  const { boundaries, headBoundary, tailBoundary } = buildPhraseLane(groups, segmentNotes, payload, plan, options);
+  const edits: Array<{ carrierId: string; key: string; offsetRatio: number | null }> = [];
+  const seen = new Set<string>();
+  const pushView = (view: PhonemeBoundaryView, raw: number | undefined): void => {
+    if (view.locked || !view.ownerCarrierId || !view.key || !(view.refSeconds > 0)) return;
+    const dedupKey = `${view.ownerCarrierId}|${view.key}`;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+    const desired = Math.min(
+      Math.max(typeof raw === 'number' && Number.isFinite(raw) ? raw : view.positionSec, view.minPositionSec),
+      view.maxPositionSec,
+    );
+    const ratio = (desired - view.basePositionSec) / view.refSeconds;
+    edits.push({
+      carrierId: view.ownerCarrierId,
+      key: view.key,
+      offsetRatio: Math.abs(ratio) < 1e-12 ? null : ratio,
+    });
+  };
+  pushView(headBoundary, target.head);
+  boundaries.forEach((view, i) => pushView(view, target.positions?.[i]));
+  pushView(tailBoundary, target.tail);
+  return edits;
 }
 
 /** 逐音素时长去掉头/尾的边距音素（每侧至多一个 SP；缺席侧传 0）。 */

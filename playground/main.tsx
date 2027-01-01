@@ -264,7 +264,7 @@ function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(params.get('theme') === 'light' ? 'light' : 'dark');
   const [clean, setClean] = useState(params.get('clean') === '1');
   const doc = useMemo(() => buildDoc(), []);
-  const curveWindows = useMemo<CurveWindowSpec[]>(() => [{ id: 'pitch', label: '音高', color: '#e3b96b', min: 48, max: 84, yAxis: 'midi', slot: 'under-notes' }], []);
+  const curveWindows = useMemo<CurveWindowSpec[]>(() => [{ id: 'pitch', label: '音高', color: '#e3b96b', min: 48, max: 84, yAxis: 'midi', slot: 'under-notes', visibility: { type: 'sounding' } }], []);
   const windowGroups = useMemo<WindowGroup[]>(() => [
     { id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID },
     { id: 'singing', label: '唱法', windowIds: ['energy', 'breathiness'], mainWindowId: 'energy' },

@@ -6,7 +6,7 @@ import { Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import { secToTick, tickToSec } from '../core/timeline';
 import type { CurveValuePoint, CurveWindowContext } from './types';
 import type { Studio } from './use-score-editor';
-import { commitCurveWindowStroke, valueAxisMapper, windowOpacity, type ResolvedCurveWindow } from './window-layers';
+import { commitCurveWindowStroke, resolveCurveVisibleIntervals, valueAxisMapper, windowOpacity, type ResolvedCurveWindow } from './window-layers';
 import { CurveStrokePreview, CurveWindowContent } from './curve-window-view';
 import { crisp, EDITOR_FONTS, useEditorTheme } from './theme';
 
@@ -92,6 +92,7 @@ export default function CurveStage({
       },
       focused,
       studio,
+      visibleIntervals: resolveCurveVisibleIntervals(spec.visibility, studio),
     };
   };
 

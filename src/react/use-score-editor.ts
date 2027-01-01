@@ -26,7 +26,7 @@ import {
   splitSelection,
   applyAutomationDurations,
   applySyllableUnits,
-  setUserBoundaryOffsets,
+  setPhonemeSequencePositions,
   type SyllableUnitInput,
 } from '../core/doc-ops';
 import {
@@ -65,13 +65,15 @@ import { DEFAULT_NOTE_LYRIC, makeNote, playbackWindow, resolveTimeline, secToTic
 import {
   buildSegmentPayloadDetailed,
   groupViews,
+  segmentPhonemeSequenceKey,
   type GroupView,
   type PhonemeBlock,
   type PhonemeBoundaryView,
   type SegmentPayload,
   type SyllableResolver,
 } from '../core/segment';
-import { phrasePhonemeLane, planPhraseBoundaryOffset } from '../core/edge-padding';
+import { phrasePhonemeLane, soundingTickIntervalsFromSegments } from '../core/edge-padding';
+import { rewriteGroupPhonemeToken, splitPhonemeTokenPrefix } from '../core/phoneme-token';
 import type { SegmentPhonemePlanResult } from '../core/phonemes';
 import { defaultFingerprint } from '../core/fingerprint';
 import { RenderQueue, type QueueItem } from './render-queue';
@@ -137,8 +139,12 @@ export interface SegmentView {
   groups: GroupView[];
   /** UI 派生视图：逐音素时长条（phrasePhonemeBlocks：DS 词时间线，声母在拍点前、韵母对齐音符起点）。 */
   blocks: PhonemeBlock[];
-  /** UI 派生视图：逐边界元数据（位置与 blocks 对齐，拖拽预览/提交共用）。 */
+  /** UI 派生视图：逐内部边界元数据（boundaries[i].positionSec = blocks[i+1].startSec）。 */
   boundaries: PhonemeBoundaryView[];
+  /** 首音素左边缘（序列起点，可越出段边界伸入句间空隙），positionSec = blocks[0].startSec。 */
+  headBoundary: PhonemeBoundaryView;
+  /** 末音素右边缘（序列终点，可越出段边界伸入句间空隙），positionSec = 末块右端。 */
+  tailBoundary: PhonemeBoundaryView;
   /** 段三层计划原始结果（用户偏移换算基准；UI 展示请用 boundaries）。 */
   plan: SegmentPhonemePlanResult;
 }
@@ -592,11 +598,14 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
 
   /** 段 → 中立契约载荷 + 指纹 + 已缓存波形 + UI 派生视图（groups/blocks/boundaries）。 */
   const views = useMemo<SegmentView[]>(() => {
-    return segments.map((segment) => {
+    const built = segments.map((segment) => {
+      const sequenceKey = segmentPhonemeSequenceKey(segment);
+      const stored = sequenceKey ? activeVocal?.phonemeSequences?.[sequenceKey] : undefined;
       const detailed = buildSegmentPayloadDetailed(segment, resolve, {
         language,
         trackLanguage: activeVocal?.language,
         curveLayers: activeVocal?.curveLayers,
+        ...(stored ? { sequencePositions: stored } : {}),
       });
       const payload = detailed.payload;
       const fingerprint = backend.fingerprint
@@ -604,11 +613,11 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         : defaultFingerprint(payload, renderConfig);
       const audio = results.get(fingerprint) ?? null;
       const groups = groupViews(segment, payload.syllables, payload.members);
-      const { blocks, boundaries } = phrasePhonemeLane(groups, segment.notes, payload, detailed.plan, {
+      const { blocks, boundaries, headBoundary, tailBoundary } = phrasePhonemeLane(groups, segment.notes, payload, detailed.plan, {
         language,
         trackLanguage: activeVocal?.language,
       });
-      return {
+      const view: SegmentView = {
         segment,
         payload,
         fingerprint,
@@ -617,10 +626,45 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         groups,
         blocks,
         boundaries,
+        headBoundary,
+        tailBoundary,
         plan: detailed.plan,
       };
+      const seqEnd = tailBoundary.positionSec;
+      const seqStart = headBoundary.positionSec;
+      return { view, seqStart, seqEnd };
     });
-  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language, activeVocal?.curveLayers]);
+    return built.map(({ view }, index) => {
+      const prev = built[index - 1];
+      const next = built[index + 1];
+      // 外缘最多拖到相邻句序列的末/首边界（或全局时间 0），序列间不重叠。
+      const prevEndRel = prev ? prev.view.segment.startSec + prev.seqEnd - view.segment.startSec : undefined;
+      const nextStartRel = next ? next.view.segment.startSec + next.seqStart - view.segment.startSec : undefined;
+      const floorHeadMin = -view.segment.startSec;
+      const headMin = Math.min(
+        prevEndRel !== undefined ? Math.max(prevEndRel, floorHeadMin) : floorHeadMin,
+        view.headBoundary.positionSec,
+      );
+      const tailMax = nextStartRel !== undefined
+        ? Math.max(nextStartRel, view.tailBoundary.positionSec)
+        : view.tailBoundary.maxPositionSec;
+      return {
+        ...view,
+        headBoundary: { ...view.headBoundary, minPositionSec: headMin },
+        tailBoundary: { ...view.tailBoundary, maxPositionSec: tailMax },
+      };
+    });
+  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language, activeVocal?.curveLayers, activeVocal?.phonemeSequences]);
+
+  /** 当前人声轨发声位置（tick 区间）：由当前音素块实时派生，排除休止组与 SP/AP 音素。 */
+  const soundingIntervals = useMemo(
+    () => soundingTickIntervalsFromSegments(
+      views.map((item) => ({ startTick: item.segment.startTick, blocks: item.blocks })),
+      doc.tempo,
+      doc.ticksPerBeat,
+    ),
+    [views, doc.tempo, doc.ticksPerBeat],
+  );
 
   const viewsWithStatus = useMemo<SegmentView[]>(() => views.map((item) => ({
     ...item,
@@ -1502,7 +1546,40 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     });
   }, [replaceDoc]);
 
-  /** 拖拽音素共享边界：按 DS 词时间线目标位置换算用户层偏移，松手落点与预览一致且不动其余块。 */
+  /** 给定候选文档重建某段的音素条布局（与 views 同一套 payload/lane 派生口径，含显式序列位置）。 */
+  const buildLaneForDoc = useCallback((nextDoc: StudioDoc, segmentIndex: number) => {
+    const trackId = activeVocalIdRef.current;
+    if (!trackId) return null;
+    const nextTrack = findVocalTrack(nextDoc, trackId);
+    const nextSegments = splitSegments(resolveTimeline(nextDoc, 0, MAX_TICK, trackId), restSplitSeconds);
+    const segment = nextSegments.find((s) => s.index === segmentIndex);
+    if (!segment) return null;
+    const sequenceKey = segmentPhonemeSequenceKey(segment);
+    const stored = sequenceKey ? nextTrack?.phonemeSequences?.[sequenceKey] : undefined;
+    const detailed = buildSegmentPayloadDetailed(segment, resolve, {
+      language,
+      trackLanguage: nextTrack?.language,
+      curveLayers: nextTrack?.curveLayers,
+      ...(stored ? { sequencePositions: stored } : {}),
+    });
+    const groups = groupViews(segment, detailed.payload.syllables, detailed.payload.members);
+    const lane = phrasePhonemeLane(groups, segment.notes, detailed.payload, detailed.plan, {
+      language,
+      trackLanguage: nextTrack?.language,
+    });
+    return {
+      segment,
+      payload: detailed.payload,
+      plan: detailed.plan,
+      groups,
+      blocks: lane.blocks,
+      boundaries: lane.boundaries,
+      headBoundary: lane.headBoundary,
+      tailBoundary: lane.tailBoundary,
+    };
+  }, [resolve, restSplitSeconds, language]);
+
+  /** 拖拽音素共享边界：直接写入显式序列边界位置（序列自身即真相），其余边界纹丝不动。 */
   const adjustPhonemeBoundary = useCallback((segmentIndex: number, blockIndex: number, boundarySec: number): void => {
     const item = viewsWithStatus.find((v) => v.segment.index === segmentIndex);
     if (!item) return;
@@ -1510,29 +1587,139 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     if (!boundary || boundary.locked) return;
     const desired = Math.min(Math.max(boundarySec, boundary.minPositionSec), boundary.maxPositionSec);
     if (Math.abs(desired - boundary.positionSec) < 1e-9) return;
-    const edit = planPhraseBoundaryOffset(
-      item.groups,
-      item.segment.notes,
-      item.payload,
-      item.plan,
-      blockIndex,
-      desired,
-      { language, trackLanguage: activeVocal?.language },
-    );
-    if (!edit) return;
-    const trackId = activeVocalIdRef.current;
-    let next = ensureItemSyllables(docRef.current, item);
+    const positions = sequencePositionsOf(item);
+    positions[blockIndex + 1] = desired;
+    const key = segmentPhonemeSequenceKey(item.segment);
+    if (!key) return;
     try {
-      next = setUserBoundaryOffsets(next, [edit], trackId);
+      const next = setPhonemeSequencePositions(
+        docRef.current, key, positions, activeVocalIdRef.current,
+        unitSyncFromPositions(item.groups, item.payload.syllables, positions),
+      );
+      if (next !== docRef.current) commit(next);
+      setError('');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       return;
     }
-    if (next !== docRef.current) commit(next);
     const left = item.blocks[blockIndex];
     const right = item.blocks[blockIndex + 1];
     note(`段 ${item.segment.index + 1} 音素「${left?.token ?? ''}/${right?.token ?? ''}」边界 ${desired.toFixed(3)}s`);
-  }, [viewsWithStatus, language, activeVocal?.language, ensureItemSyllables, commit, note]);
+  }, [viewsWithStatus, commit, note]);
+
+  /** 拖拽句首/句尾音素边缘：序列外缘可跨句间空隙自由伸缩，撞到相邻序列边界即停，只改变首/末音素时长。 */
+  const adjustPhonemeEdgeBoundary = useCallback((segmentIndex: number, edge: 'head' | 'tail', boundarySec: number): void => {
+    const item = viewsWithStatus.find((v) => v.segment.index === segmentIndex);
+    if (!item) return;
+    const boundary = edge === 'head' ? item.headBoundary : item.tailBoundary;
+    if (!boundary || boundary.locked) return;
+    const desired = Math.min(Math.max(boundarySec, boundary.minPositionSec), boundary.maxPositionSec);
+    if (Math.abs(desired - boundary.positionSec) < 1e-9) return;
+    const positions = sequencePositionsOf(item);
+    positions[edge === 'head' ? 0 : positions.length - 1] = desired;
+    const key = segmentPhonemeSequenceKey(item.segment);
+    if (!key) return;
+    try {
+      const next = setPhonemeSequencePositions(
+        docRef.current, key, positions, activeVocalIdRef.current,
+        unitSyncFromPositions(item.groups, item.payload.syllables, positions),
+      );
+      if (next !== docRef.current) commit(next);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    note(`段 ${item.segment.index + 1} ${edge === 'head' ? '句首' : '句尾'}音素边界 ${desired.toFixed(3)}s`);
+  }, [viewsWithStatus, commit, note]);
+
+  /** 重写单个非休止音素 token（可带 lang/ 前缀）：显式固化整段序列边界位置，所有音素时长保持不变。 */
+  const rewritePhoneme = useCallback((carrierId: string, tokenIndex: number, nextToken: string): boolean => {
+    const clean = nextToken.trim();
+    if (!clean || /\s/.test(clean) || !splitPhonemeTokenPrefix(clean).name) {
+      setError('音素需为单个非空 token（可带 lang/ 前缀），不能包含空格');
+      return false;
+    }
+    const item = viewsWithStatus.find((v) =>
+      v.blocks.some((block) => !block.rest && block.carrierId === carrierId));
+    if (!item) {
+      setError('目标音素不可编辑');
+      return false;
+    }
+    let blockIndex = -1;
+    {
+      let currentGroup = -1;
+      let counter = 0;
+      for (let i = 0; i < item.blocks.length; i += 1) {
+        const b = item.blocks[i]!;
+        if (b.groupIndex !== currentGroup) {
+          currentGroup = b.groupIndex;
+          counter = 0;
+        }
+        if (b.carrierId === carrierId && counter === tokenIndex) {
+          blockIndex = i;
+          break;
+        }
+        counter += 1;
+      }
+    }
+    if (blockIndex < 0) {
+      setError('未找到对应音素');
+      return false;
+    }
+    const block = item.blocks[blockIndex]!;
+    const group = item.groups[block.groupIndex];
+    if (!group || block.rest || group.rest || group.synthetic || block.carrierId !== carrierId) {
+      setError('仅非休止实音块支持重写');
+      return false;
+    }
+    const curTokens = [...group.phonemes];
+    if (tokenIndex >= curTokens.length) {
+      setError('音素下标越界');
+      return false;
+    }
+    if (curTokens[tokenIndex] === clean) return true;
+
+    const unitDurations = item.blocks.filter((b) => b.groupIndex === block.groupIndex).map((b) => b.durSec);
+    const targetPositions = sequencePositionsOf(item);
+    const trackId = activeVocalIdRef.current;
+    const sequenceKey = segmentPhonemeSequenceKey(item.segment);
+    const base = ensureItemSyllables(docRef.current, item);
+    try {
+      let next = rewriteGroupPhonemeToken(base, {
+        carrierId,
+        tokenIndex,
+        token: clean,
+        basePhonemes: curTokens,
+        language: item.payload.syllables[block.groupIndex]?.language,
+        automationDurations: unitDurations,
+      }, trackId);
+      if (sequenceKey) {
+        next = setPhonemeSequencePositions(
+          next, sequenceKey, targetPositions, trackId,
+          unitSyncFromPositions(item.groups, item.payload.syllables, targetPositions),
+        );
+      }
+      if (next !== base) {
+        const l1 = buildLaneForDoc(next, item.segment.index);
+        if (!l1 || l1.blocks.length !== item.blocks.length) {
+          throw new Error('该 token 组合改变了音素序列结构，无法保持当前音素时长');
+        }
+        l1.blocks.forEach((blk, j) => {
+          if (Math.abs(blk.startSec - targetPositions[j]!) > 1e-6 || Math.abs(blk.durSec - (targetPositions[j + 1]! - targetPositions[j]!)) > 1e-6) {
+            throw new Error('该 token 组合改变了音素词结构，无法保持当前音素时长');
+          }
+        });
+      }
+      commit(next);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+    note(`音素已重写为「${clean}」`);
+    return true;
+  }, [viewsWithStatus, ensureItemSyllables, buildLaneForDoc, commit, note]);
 
   /** 手动触发音素时长预测（音符右键菜单）：整段原子校验后写编辑层，保留用户层相对编辑。 */
   const predictPhonemes = useCallback(async (noteIds: readonly string[]): Promise<void> => {
@@ -1744,6 +1931,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
 
   return {
     doc,
+    soundingIntervals,
     notes,
     activeTrackId: activeTrack?.id ?? '',
     activeTrack,
@@ -1864,10 +2052,43 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     applyMidiTracks,
     exportWav,
     adjustPhonemeBoundary,
+    adjustPhonemeEdgeBoundary,
+    rewritePhoneme,
     predictPhonemes,
     clearStaleAudio,
     candidatesOf: (lyric: string) => backend.pinyinCandidates?.(lyric) ?? [],
   };
+}
+
+/** 段未垫序列的 N+1 个边界位置（相对段起点秒）：首外缘、内部边界、末外缘。 */
+function sequencePositionsOf(item: Pick<SegmentView, 'headBoundary' | 'boundaries' | 'tailBoundary'>): number[] {
+  return [
+    item.headBoundary.positionSec,
+    ...item.boundaries.map((b) => b.positionSec),
+    item.tailBoundary.positionSec,
+  ];
+}
+
+/** 把整段序列位置切回各非休止音节的逐音素时长，供同步 syllable.automation 并清除旧 user 比例层。 */
+function unitSyncFromPositions(
+  groups: readonly GroupView[],
+  syllables: SegmentPayload['syllables'],
+  positions: readonly number[],
+): Array<{ carrierId: string; durations: number[] }> {
+  const out: Array<{ carrierId: string; durations: number[] }> = [];
+  let cursor = 0;
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const group = groups[gi]!;
+    const size = syllables[gi]?.phonemes.length ?? group.phonemes.length;
+    const carrierId = group.ids[0];
+    if (!group.rest && size > 0 && carrierId) {
+      const durations: number[] = [];
+      for (let k = 0; k < size; k += 1) durations.push(positions[cursor + k + 1]! - positions[cursor + k]!);
+      out.push({ carrierId, durations });
+    }
+    cursor += size;
+  }
+  return out;
 }
 
 export type Studio = ReturnType<typeof useScoreEditor>;

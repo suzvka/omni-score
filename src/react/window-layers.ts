@@ -1,7 +1,7 @@
 /**
  * 窗口分组 / 曲线窗口的纯函数状态机与映射工具（无 React、无 DOM，便于单测）。
  */
-import { PIANO_ROLL_WINDOW_ID, type CurvePreset, type CurveValuePoint, type CurveWindowSpec, type WindowGroup } from './types';
+import { PIANO_ROLL_WINDOW_ID, type CurvePreset, type CurveValuePoint, type CurveVisibilityPolicy, type CurveWindowSpec, type TickInterval, type WindowGroup } from './types';
 import type { Studio } from './use-score-editor';
 
 export const FOCUS_OPACITY = 0.95;
@@ -19,6 +19,7 @@ export interface ResolvedCurveWindow {
   slot: 'under-notes' | 'over-notes';
   defaultOverlayOn?: readonly string[];
   readonly?: boolean;
+  visibility?: CurveVisibilityPolicy;
   readValues?: CurveWindowSpec['readValues'];
   onPaintLine?: CurveWindowSpec['onPaintLine'];
   render?: CurveWindowSpec['render'];
@@ -109,6 +110,7 @@ export function resolveCurveWindows(args: {
         slot: spec.slot ?? prev.slot,
         defaultOverlayOn: spec.defaultOverlayOn ?? prev.defaultOverlayOn,
         readonly: spec.readonly ?? prev.readonly,
+        visibility: spec.visibility ?? prev.visibility,
         readValues: spec.readValues ?? prev.readValues,
         onPaintLine: spec.onPaintLine ?? prev.onPaintLine,
         render: spec.render ?? prev.render,
@@ -126,6 +128,7 @@ export function resolveCurveWindows(args: {
         slot: spec.slot ?? 'over-notes',
         defaultOverlayOn: spec.defaultOverlayOn,
         readonly: spec.readonly,
+        visibility: spec.visibility,
         readValues: spec.readValues,
         onPaintLine: spec.onPaintLine,
         render: spec.render,
@@ -203,6 +206,106 @@ export function effectiveFocusWindowId(state: WindowGroupState, group: ResolvedW
 /** 统一不透明度：焦点取 FOCUS_OPACITY、非焦点取 BLUR_OPACITY（焦点高于非焦点）。 */
 export function windowOpacity(windowId: string, focusedWindowId: string): number {
   return windowId === focusedWindowId ? FOCUS_OPACITY : BLUR_OPACITY;
+}
+
+/** 规范化 tick 区间：去非法/非正长度、排序、合并重叠与相切项。 */
+export function normalizeTickIntervals(intervals: readonly TickInterval[]): TickInterval[] {
+  const valid = intervals
+    .filter((it) => it && Number.isFinite(it.from) && Number.isFinite(it.to) && it.to - it.from > 1e-6)
+    .map((it) => ({ from: it.from, to: it.to }))
+    .sort((a, b) => a.from - b.from || a.to - b.to);
+  const out: TickInterval[] = [];
+  for (const item of valid) {
+    const last = out[out.length - 1];
+    if (last && item.from <= last.to + 1e-6) {
+      if (item.to > last.to) last.to = item.to;
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** 解析子窗口时间轴显示策略为可见区间：null = 常显；数组 = 仅在这些区间显示。 */
+export function resolveCurveVisibleIntervals(
+  visibility: CurveVisibilityPolicy | undefined,
+  studio: Pick<Studio, 'soundingIntervals'>,
+): readonly TickInterval[] | null {
+  if (!visibility) return null;
+  if (typeof visibility === 'function') {
+    return normalizeTickIntervals(visibility({ studio: studio as Studio, soundingIntervals: studio.soundingIntervals }) ?? []);
+  }
+  if (visibility.type === 'sounding') return studio.soundingIntervals;
+  if (visibility.type === 'intervals') return normalizeTickIntervals(visibility.intervals ?? []);
+  return null;
+}
+
+export function isTickInIntervals(intervals: readonly TickInterval[] | null, tick: number): boolean {
+  if (!intervals) return true;
+  let lo = 0;
+  let hi = intervals.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const it = intervals[mid]!;
+    if (tick < it.from) hi = mid - 1;
+    else if (tick > it.to) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/**
+ * 把折线顶点序列精确裁剪到可见 tick 区间：端点按相邻顶点线性插值收口，空档处断开为多条折线。
+ * 非有限值（null/NaN）处断开；intervals 为 null 时不按区间裁剪。返回的每条折线至少含 2 个点。
+ */
+export function clipPointsToTickIntervals(
+  points: readonly CurveValuePoint[],
+  intervals: readonly TickInterval[] | null,
+): CurveValuePoint[][] {
+  const out: CurveValuePoint[][] = [];
+  let current: CurveValuePoint[] = [];
+  const flush = (): void => {
+    if (current.length >= 2) out.push(current);
+    current = [];
+  };
+  const pushVertex = (tick: number, value: number): void => {
+    const last = current[current.length - 1];
+    if (last && Math.abs(last.tick - tick) <= 1e-7 && Math.abs(last.value - value) <= 1e-9) return;
+    current.push({ tick, value });
+  };
+
+  const emitPiece = (p0: CurveValuePoint, p1: CurveValuePoint): void => {
+    if (p1.tick - p0.tick <= 1e-7) return;
+    const last = current[current.length - 1];
+    if (!last || Math.abs(last.tick - p0.tick) > 1e-6) {
+      flush();
+      current.push({ tick: p0.tick, value: p0.value });
+    }
+    pushVertex(p1.tick, p1.value);
+  };
+
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const a = points[i]!;
+    const b = points[i + 1]!;
+    if (!Number.isFinite(a.value) || !Number.isFinite(b.value) || b.tick <= a.tick) {
+      flush();
+      continue;
+    }
+    const span = b.tick - a.tick;
+    const at = (t: number): number => a.value + ((t - a.tick) / span) * (b.value - a.value);
+    if (!intervals) {
+      emitPiece(a, b);
+      continue;
+    }
+    for (const it of intervals) {
+      if (it.to < a.tick || it.from > b.tick) continue;
+      const s0 = Math.max(a.tick, it.from);
+      const s1 = Math.min(b.tick, it.to);
+      if (s1 - s0 > 1e-7) emitPiece({ tick: s0, value: at(s0) }, { tick: s1, value: at(s1) });
+    }
+  }
+  flush();
+  return out;
 }
 
 /** 值域 y 映射（带上下留白 PAD），top/height 为未留白网格矩形。 */

@@ -8,7 +8,7 @@
  * `setTempo` 与 `docSpan` 是文档级操作。
  */
 import { sortNotes, tickToSec } from './timeline';
-import { requireVocalTrack, updateVocalTrack } from './tracks';
+import { findVocalTrack, requireVocalTrack, updateVocalTrack } from './tracks';
 import { audioClipEndTick } from './audio';
 import {
   noteId,
@@ -584,6 +584,74 @@ export function setUserBoundaryOffsets(
     });
     if (matched !== byCarrier.size) throw new Error('setUserBoundaryOffsets: unknown carrier id');
     return changed ? { ...track, notes } : track;
+  });
+}
+
+/**
+ * 写入/删除段音素序列边界位置（VocalTrack.phonemeSequences，最高权限真相源）：
+ * - positions 为 null 时删除 key；否则校验 key 非空、positions 长度 >= 2、全有限数且相邻差 >= 1e-4，非法抛 Error；
+ * - 若提供 unitSync，对匹配 syllable 音素数的载体写入 automation.durations 并清除 user 偏移（不合法项跳过）。
+ */
+export function setPhonemeSequencePositions(
+  doc: StudioDoc,
+  key: string,
+  positions: readonly number[] | null,
+  trackId?: string,
+  unitSync?: ReadonlyArray<{ carrierId: string; durations: readonly number[] }>,
+): StudioDoc {
+  if (!findVocalTrack(doc, trackId)) return doc;
+  if (positions !== null) {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new Error('setPhonemeSequencePositions: key must be a non-empty string');
+    }
+    if (!Array.isArray(positions) || positions.length < 2) {
+      throw new Error('setPhonemeSequencePositions: positions must be an array of at least 2 numbers');
+    }
+    for (let i = 0; i < positions.length; i += 1) {
+      const value = positions[i];
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error('setPhonemeSequencePositions: positions must be finite numbers');
+      }
+      if (i > 0 && value - positions[i - 1]! < 1e-4) {
+        throw new Error('setPhonemeSequencePositions: positions must be strictly increasing (diff >= 1e-4)');
+      }
+    }
+  }
+
+  return updateVocalTrack(doc, trackId, (track) => {
+    const nextSequences: Record<string, number[]> = { ...(track.phonemeSequences ?? {}) };
+    if (positions === null) {
+      delete nextSequences[key];
+    } else {
+      nextSequences[key] = [...positions];
+    }
+
+    let nextNotes = track.notes;
+    if (unitSync && unitSync.length > 0) {
+      const syncByCarrier = new Map<string, readonly number[]>();
+      for (const item of unitSync) syncByCarrier.set(item.carrierId, item.durations);
+      nextNotes = track.notes.map((note) => {
+        const durations = syncByCarrier.get(note.id);
+        const syl = note.syllable;
+        if (!durations || !syl || syl.phonemes.length !== durations.length || durations.length === 0) {
+          return note;
+        }
+        const sum = durations.reduce((total, value) => total + value, 0);
+        if (durations.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0) || !(sum > 0)) {
+          return note;
+        }
+        const signature = phonemeUnitSignature(syl.phonemes, syl.language);
+        const { user: _user, ...rest } = syl;
+        return {
+          ...note,
+          syllable: {
+            ...rest,
+            automation: { durations: [...durations], signature },
+          },
+        };
+      });
+    }
+    return { ...track, phonemeSequences: nextSequences, notes: nextNotes };
   });
 }
 

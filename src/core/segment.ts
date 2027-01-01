@@ -55,6 +55,8 @@ export interface SegmentPayload {
   curves: CurveSlice;
   /** 宿主自定义曲线层快照（活动人声轨 `VocalTrack.curveLayers`；编辑器不解释其含义，供宿主后端消费）。 */
   curveLayers?: Record<string, SparseCurve>;
+  /** 未垫音素序列 N+1 个相对段起点秒位置；存在时 `effective` 为相邻位置差、序列时长不受音符总秒约束。 */
+  sequencePositions?: number[];
 }
 
 /** 详版构建结果：契约载荷 + 边界元数据（UI 拖拽/预览派生视图，不进默认指纹）。 */
@@ -104,6 +106,8 @@ export interface BuildSegmentPayloadOptions {
   planOf?: SyllablePlanLookup;
   /** 活动人声轨的自定义曲线层（原样进 payload.curveLayers）。 */
   curveLayers?: Record<string, SparseCurve>;
+  /** 未垫音素序列 N+1 个相对段起点秒位置（最高权限真相源；通过 validSequencePositions 校验时生效）。 */
+  sequencePositions?: readonly number[];
 }
 
 /** 内部短休止合并阈值（秒）：时长 < 0.2s 且左右紧邻非休止实音的纯 SP 休止并入前一音符。 */
@@ -121,6 +125,22 @@ export interface ShortRestPayloadView {
   effective?: readonly number[];
   baseEffective?: readonly number[];
   userOffsets?: readonly (Record<string, number> | undefined)[];
+  sequencePositions?: readonly number[];
+}
+
+/** 校验未垫序列边界位置：长度 === blockCount + 1（blockCount >= 1），全有限数且相邻差 >= 1e-4。 */
+export function validSequencePositions(positions: unknown, blockCount: number): positions is number[] {
+  return Array.isArray(positions)
+    && Number.isInteger(blockCount)
+    && blockCount >= 1
+    && positions.length === blockCount + 1
+    && positions.every((value) => typeof value === 'number' && Number.isFinite(value))
+    && positions.slice(1).every((value, index) => value - positions[index] >= 1e-4);
+}
+
+/** 段在 VocalTrack.phonemeSequences 中的键：段首音符 id（空段返回 null）。 */
+export function segmentPhonemeSequenceKey(segment: Pick<Segment, 'notes'>): string | null {
+  return segment.notes[0]?.id ?? null;
 }
 
 function isPureSpTokens(tokens: readonly string[] | undefined): boolean {
@@ -148,6 +168,7 @@ export function mergeShortRestUnits<T extends ShortRestPayloadView>(
   notes: readonly TimelineNote[],
   payload: T,
 ): { notes: TimelineNote[]; payload: T } {
+  if (Array.isArray(payload.sequencePositions)) return { notes: [...notes], payload };
   const unitIndexById = new Map<string, number>();
   payload.members.forEach((ids, unitIndex) => {
     ids.forEach((id) => {
@@ -365,24 +386,34 @@ export function buildSegmentPayloadDetailed(
     ...(unit.legacyPlan ? { legacyPlan: unit.legacyPlan } : {}),
   })));
 
+  const totalTokens = syllables.reduce((sum, syllable) => sum + syllable.phonemes.length, 0);
+  const seqPositions = validSequencePositions(options.sequencePositions, totalTokens)
+    ? [...options.sequencePositions]
+    : undefined;
+
   return {
     payload: {
       syllables,
       members,
       unknown,
-      effective: plan.effective,
+      effective: seqPositions
+        ? seqPositions.slice(1).map((pos, index) => pos - seqPositions[index]!)
+        : plan.effective,
       baseEffective: plan.baseEffective,
-      userOffsets: units.map((unit) => (
-        unit.rest || !unit.spec
-          ? {}
-          : validUserOffsets(unit.spec.user, unit.tokens.length, phonemeUnitSignature(unit.tokens, unit.spec.language))
-      )),
+      userOffsets: seqPositions
+        ? syllables.map(() => ({}))
+        : units.map((unit) => (
+            unit.rest || !unit.spec
+              ? {}
+              : validUserOffsets(unit.spec.user, unit.tokens.length, phonemeUnitSignature(unit.tokens, unit.spec.language))
+          )),
       headPadSeconds: headPad,
       tailPadSeconds: tailPad,
       curves: segment.curves ?? emptyCurveSlice(),
       ...(options.curveLayers && Object.keys(options.curveLayers).length
         ? { curveLayers: options.curveLayers }
         : {}),
+      ...(seqPositions ? { sequencePositions: seqPositions } : {}),
     },
     plan,
   };

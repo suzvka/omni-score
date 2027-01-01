@@ -16,6 +16,7 @@ export type { WindowBarProps, WindowBarItem } from './WindowBar';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
 export { useScoreEditor } from './use-score-editor';
 export { autoSnapDivision, AUTO_SNAP_MIN_PX } from './snap-grid';
+export { clipPointsToTickIntervals, isTickInIntervals, resolveCurveVisibleIntervals } from './window-layers';
 export { NOTE_RESIZE_ZONE_PX, canStartNoteResize, PIANO_ROLL_WINDOW_ID } from './types';
 export {
   DARK_THEME,
@@ -53,6 +54,8 @@ export type {
   CurvePreset,
   WindowGroup,
   CurveWindowSpec,
+  CurveVisibilityPolicy,
+  TickInterval,
   CurveWindowContext,
   CurveValuePoint,
   PianoOverlayContext,

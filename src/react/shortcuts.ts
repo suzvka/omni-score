@@ -82,7 +82,7 @@ export const SHORTCUT_NOTE_GROUPS: ReadonlyArray<{ title: string; lines: Readonl
   {
     title: '鼠标与滚轮',
     lines: [
-      '右键点音符删除（按住滑动连删）· 右键/中键拖动平移视图 · 标尺拖动 scrub',
+      '音符工具右键删音符（滑动连删）· 点击/选择工具右键开音符菜单 · 右键/中键拖动平移视图 · 标尺拖动 scrub',
       '网格：滚轮滚动 · Shift+滚轮横滚 · Ctrl+滚轮时间缩放 · Alt+滚轮行高缩放',
       '标尺 / 音素 lane 上滚轮时间缩放 · 键位栏上滚轮行高缩放',
     ],

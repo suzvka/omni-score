@@ -127,6 +127,11 @@ export interface VocalTrack {
   curves: VocalCurves;
   /** 宿主自定义曲线容器（key 由宿主约定，如 'pitch'）；编辑器不解释其含义。 */
   curveLayers?: Record<string, SparseCurve>;
+  /**
+   * 音素序列边界位置（最高权限真相源）：键为段首音符 id（段标识），值为 N+1 个相对段起点的秒位置，严格递增；
+   * 存在时音素序列时长由相邻位置差决定，优先级高于 `syllable.automation.durations` 与 `syllable.user.offsets`。
+   */
+  phonemeSequences?: Record<string, number[]>;
 }
 
 /** 宿主自定义的稀疏曲线：独立步长网格，从 tick 0 起算；`null` 为空洞（宿主自行决定回退语义）。 */

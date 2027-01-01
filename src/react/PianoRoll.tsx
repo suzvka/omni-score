@@ -19,6 +19,7 @@ import type { Studio } from './use-score-editor';
 import { AUTO_SNAP_MIN_PX } from './snap-grid';
 import { NOTE_RESIZE_ZONE_PX, canStartNoteResize, type CanvasGestureHandler, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec } from './types';
 import type { PhonemeBlock } from '../core/segment';
+import { phonemeDisplayLabel, splitPhonemeTokenPrefix } from '../core/phoneme-token';
 import { secToTick, tickToSec } from '../core/timeline';
 import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
 import { useEditorTheme, notePaletteOf, phonemePaletteOf, baseColorOf, activeTrackColorIndex, crisp, withAlpha, EDITOR_FONTS } from './theme';
@@ -53,6 +54,7 @@ type Drag =
   | { kind: 'resize'; id: string; endTick: number }
   | { kind: 'marquee'; fromTick: number; fromMidi: number; toTick: number; toMidi: number; additive: boolean }
   | { kind: 'phoneme'; segmentIndex: number; blockIndex: number; sec: number; grab: number }
+  | { kind: 'phoneme-edge'; segmentIndex: number; edge: 'head' | 'tail'; sec: number; grab: number }
   /** FL 心智：右键/中键拖拽平移视图（从空白或键位栏发起，划过音符不删）。 */
   | { kind: 'pan'; baseScrollX: number; baseScrollY: number; startX: number; startY: number }
   /** 右键删除会话：按住右键划过音符连续删除。 */
@@ -139,8 +141,17 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
   const [flashes, setFlashes] = useState<FlashModel[]>([]);
   const [activePianoKey, setActivePianoKey] = useState<number | null>(null);
   const [hoverHandleTick, setHoverHandleTick] = useState<number | null>(null);
-  /** 音符操作菜单（点击工具：桌面右键 / 触屏长按）。坐标为画布内像素。 */
+  /** 音符操作菜单（点击/选择工具：桌面右键；点击工具触屏长按）。坐标为画布内像素。 */
   const [menu, setMenu] = useState<{ x: number; y: number; noteId: string } | null>(null);
+  /** 音素序列右键重写浮层：锚定指针位置并夹在画布内。 */
+  const [phonemeEdit, setPhonemeEdit] = useState<{
+    carrierId: string;
+    tokenIndex: number;
+    initialToken: string;
+    label: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const dragRef = useRef<Drag>(null);
   const gestureRef = useRef<CanvasGestureHandler | undefined>(gesture);
   gestureRef.current = gesture;
@@ -256,7 +267,15 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
   const offset = (segmentStartTick: number, sec: number): number => segmentStartTick + secToTick(sec, doc.tempo, ppq);
   const phonemeCells = useMemo(() => {
     const live = drag?.kind === 'phoneme' ? drag : null;
-    const cells: Array<{ from: number; to: number; block: PhonemeBlock; dragging: boolean }> = [];
+    const liveEdge = drag?.kind === 'phoneme-edge' ? drag : null;
+    const cells: Array<{
+      from: number;
+      to: number;
+      block: PhonemeBlock;
+      tokenIndex: number;
+      unitLanguage?: string;
+      dragging: boolean;
+    }> = [];
     for (const item of studio.views) {
       const blocks = item.blocks;
       const bi = live && live.segmentIndex === item.segment.index ? live.blockIndex : -1;
@@ -264,18 +283,38 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       const livePos = bi >= 0 && boundary && !boundary.locked
         ? Math.min(Math.max(live!.sec, boundary.minPositionSec), boundary.maxPositionSec)
         : null;
+      const edgeBoundary = liveEdge && liveEdge.segmentIndex === item.segment.index
+        ? (liveEdge.edge === 'head' ? item.headBoundary : item.tailBoundary)
+        : undefined;
+      const liveEdgePos = edgeBoundary && !edgeBoundary.locked
+        ? Math.min(Math.max(liveEdge!.sec, edgeBoundary.minPositionSec), edgeBoundary.maxPositionSec)
+        : null;
       let startSec = blocks[0]?.startSec ?? 0;
+      let currentGroup = -1;
+      let localIndex = 0;
       for (let i = 0; i < blocks.length; i += 1) {
         const block = blocks[i]!;
+        if (block.groupIndex !== currentGroup) {
+          currentGroup = block.groupIndex;
+          localIndex = 0;
+        }
+        const tokenIndex = localIndex;
+        localIndex += 1;
+        const cellStartSec = i === 0 && liveEdgePos !== null && liveEdge?.edge === 'head' ? liveEdgePos : startSec;
         const baseEnd = i < blocks.length - 1
           ? item.boundaries[i]?.positionSec ?? startSec + block.durSec
           : block.startSec + block.durSec;
-        const endSec = i === bi && livePos !== null ? livePos : baseEnd;
+        const endSec = i === blocks.length - 1 && liveEdgePos !== null && liveEdge?.edge === 'tail'
+          ? liveEdgePos
+          : i === bi && livePos !== null ? livePos : baseEnd;
+        const edgeDragging = liveEdgePos !== null && ((liveEdge?.edge === 'head' && i === 0) || (liveEdge?.edge === 'tail' && i === blocks.length - 1));
         cells.push({
-          from: offset(item.segment.startTick, startSec),
+          from: offset(item.segment.startTick, cellStartSec),
           to: offset(item.segment.startTick, endSec),
           block,
-          dragging: bi >= 0 && (i === bi || i === bi + 1),
+          tokenIndex,
+          unitLanguage: item.payload.syllables[block.groupIndex]?.language,
+          dragging: edgeDragging || (bi >= 0 && (i === bi || i === bi + 1)),
         });
         startSec = endSec;
       }
@@ -285,12 +324,23 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
   }, [studio.views, drag, doc.tempo, ppq]);
 
   const playheadTick = secToTick(studio.playhead, doc.tempo, ppq);
-  /** 拖动音素边界时，当前共享边界的绝对 tick（青色高亮线位置）。 */
+  /** 拖动音素边界时，当前共享边界/首尾边缘的绝对 tick（高亮线位置）。 */
   const draggingBoundary = useMemo(() => {
+    if (drag?.kind === 'phoneme-edge') {
+      const item = studio.views.find((v) => v.segment.index === drag.segmentIndex);
+      const boundary = item ? (drag.edge === 'head' ? item.headBoundary : item.tailBoundary) : undefined;
+      if (!item || !boundary || boundary.locked) return null;
+      const pos = Math.min(Math.max(drag.sec, boundary.minPositionSec), boundary.maxPositionSec);
+      return offset(item.segment.startTick, pos);
+    }
     if (drag?.kind !== 'phoneme') return null;
-    const idx = phonemeCells.findIndex((cell) => cell.dragging);
-    return idx >= 0 ? phonemeCells[idx + 1]?.from ?? null : null;
-  }, [phonemeCells, drag]);
+    const item = studio.views.find((v) => v.segment.index === drag.segmentIndex);
+    const boundary = item?.boundaries[drag.blockIndex];
+    if (!item || !boundary || boundary.locked) return null;
+    const pos = Math.min(Math.max(drag.sec, boundary.minPositionSec), boundary.maxPositionSec);
+    return offset(item.segment.startTick, pos);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studio.views, drag]);
   const notesShown = useMemo(
     () =>
       notes
@@ -517,8 +567,8 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       return;
     }
     if (e.evt.button === 2) {
-      if (view.tool === 'tap') {
-        // 点击工具：右键 = 音符操作菜单（未选中先聚焦；已选中保留选区以操作整个选区）
+      if (view.tool !== 'draw') {
+        // 点击/选择工具：右键 = 音符操作菜单（未选中先聚焦；已选中保留选区以操作整个选区）
         if (!studio.selection.has(id)) studio.setSelection(new Set([id]));
         openMenu(id, point);
         return;
@@ -530,9 +580,15 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     noteDownAction(id, point, e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
   };
 
-  /** lane 区按下：命中可拖边界手柄（由手柄元素自身触发），落到空白处不做事。 */
+  /** lane 手柄按下：仅左键发起边界拖拽；右键吞掉不进入平移，也不误拖边界。 */
   const onLaneDown = (e: KonvaEventObject<MouseEvent>, segmentIndex: number, segmentStartTick: number, blockIndex: number): void => {
+    if (e.evt.button !== 0) {
+      if (e.evt.button === 2) e.cancelBubble = true;
+      return;
+    }
     e.cancelBubble = true;
+    setMenu(null);
+    setPhonemeEdit(null);
     const point = pointOf(e);
     if (!point) return;
     laneDownAt(point, segmentIndex, segmentStartTick, blockIndex);
@@ -553,10 +609,35 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     setDrag(live);
   };
 
+  const onLaneEdgeDown = (e: KonvaEventObject<MouseEvent>, segmentIndex: number, edge: 'head' | 'tail'): void => {
+    if (e.evt.button !== 0) {
+      if (e.evt.button === 2) e.cancelBubble = true;
+      return;
+    }
+    e.cancelBubble = true;
+    setMenu(null);
+    setPhonemeEdit(null);
+    const point = pointOf(e);
+    if (!point) return;
+    laneEdgeDownAt(point, segmentIndex, edge);
+  };
+
+  const laneEdgeDownAt = (point: { x: number; y: number }, segmentIndex: number, edge: 'head' | 'tail'): void => {
+    const item = studio.views.find((v) => v.segment.index === segmentIndex);
+    const boundary = item ? (edge === 'head' ? item.headBoundary : item.tailBoundary) : undefined;
+    if (!item || !boundary || boundary.locked) return;
+    const pointerSec = tickToSec(Math.max(0, tickAt(point.x)) - item.segment.startTick, doc.tempo, ppq);
+    const boundarySec = boundary.positionSec;
+    const live: Drag = { kind: 'phoneme-edge', segmentIndex, edge, sec: boundarySec, grab: boundarySec - pointerSec };
+    dragRef.current = live;
+    setDrag(live);
+  };
+
   const onStageDown = (e: KonvaEventObject<MouseEvent>): void => {
     const point = pointOf(e);
     if (!point) return;
     setMenu(null);
+    setPhonemeEdit(null);
     if (tryGestureDown(e, point)) {
       e.evt.preventDefault();
       return;
@@ -667,6 +748,19 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       setDrag(next);
       return;
     }
+    if (current.kind === 'phoneme-edge') {
+      const item = studio.views.find((v) => v.segment.index === current.segmentIndex);
+      const boundary = item ? (current.edge === 'head' ? item.headBoundary : item.tailBoundary) : undefined;
+      if (!item || !boundary || boundary.locked) return;
+      const sec = Math.min(
+        Math.max(tickToSec(Math.max(0, raw) - item.segment.startTick, doc.tempo, ppq) + current.grab, boundary.minPositionSec),
+        boundary.maxPositionSec,
+      );
+      const next: Drag = { ...current, sec };
+      dragRef.current = next;
+      setDrag(next);
+      return;
+    }
     const target = Math.max(0, studio.snapFor(raw - current.grab));
     const dx = target - current.anchorStart;
     const dy = clampMidi(midiAt(point.y)) - current.anchorMidi;
@@ -727,6 +821,12 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     }
     if (current.kind === 'phoneme') {
       studio.adjustPhonemeBoundary(current.segmentIndex, current.blockIndex, current.sec);
+      const item = studio.views.find((v) => v.segment.index === current.segmentIndex);
+      if (item) pushFlash({ kind: 'line', start: 0, length: 0, midi: 0, tick: offset(item.segment.startTick, current.sec) });
+      return;
+    }
+    if (current.kind === 'phoneme-edge') {
+      studio.adjustPhonemeEdgeBoundary(current.segmentIndex, current.edge, current.sec);
       const item = studio.views.find((v) => v.segment.index === current.segmentIndex);
       if (item) pushFlash({ kind: 'line', start: 0, length: 0, midi: 0, tick: offset(item.segment.startTick, current.sec) });
       return;
@@ -834,6 +934,23 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     }
     hostRef.current?.focus();
     laneDownAt(point, segmentIndex, segmentStartTick, blockIndex);
+  };
+
+  const onLaneEdgePointerDown = (e: KonvaEventObject<PointerEvent>, segmentIndex: number, edge: 'head' | 'tail'): void => {
+    if (!isTouchPointer(e)) return;
+    e.cancelBubble = true;
+    e.evt.preventDefault();
+    const point = pointOf(e);
+    if (!point) return;
+    setMenu(null);
+    setPhonemeEdit(null);
+    activePointers.current.set(e.evt.pointerId, point);
+    if (activePointers.current.size >= 2) {
+      beginPinch(point, e.evt.pointerId);
+      return;
+    }
+    hostRef.current?.focus();
+    laneEdgeDownAt(point, segmentIndex, edge);
   };
 
   const onStagePointerDown = (e: KonvaEventObject<PointerEvent>): void => {
@@ -1459,8 +1576,42 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
             const y = size.h - LANE_H + 5;
             const rest = cell.block.rest;
             const unknown = cell.block.unknown;
+            const carrierId = cell.block.carrierId;
+            const editablePhoneme = !rest && !cell.block.locked && carrierId !== null;
+            const editingThis = phonemeEdit !== null && phonemeEdit.carrierId === carrierId && phonemeEdit.tokenIndex === cell.tokenIndex;
+            const label = phonemeDisplayLabel(cell.block.token, cell.unitLanguage);
             return (
-              <Group key={`phon${i}`}>
+              <Group
+                key={`phon${i}`}
+                onMouseDown={(e) => {
+                  if (e.evt.button !== 2) return;
+                  e.cancelBubble = true;
+                  e.evt.preventDefault();
+                  setMenu(null);
+                }}
+                onContextMenu={(e) => {
+                  e.evt.preventDefault();
+                  e.cancelBubble = true;
+                  if (!editablePhoneme || !carrierId) return;
+                  const point = pointOf(e);
+                  if (!point) return;
+                  setPhonemeEdit({
+                    carrierId,
+                    tokenIndex: cell.tokenIndex,
+                    initialToken: cell.block.token,
+                    label,
+                    x: Math.min(Math.max(LEFT + 4, point.x), Math.max(LEFT + 4, size.w - 236)),
+                    y: Math.max(GRID_TOP + 4, size.h - LANE_H - 96),
+                  });
+                }}
+              >
+                <Rect
+                  x={from}
+                  y={size.h - LANE_H}
+                  width={Math.max(1, width)}
+                  height={LANE_H}
+                  fill="transparent"
+                />
                 <Rect
                   x={from}
                   y={y}
@@ -1468,14 +1619,14 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                   height={LANE_H - 10}
                   cornerRadius={2}
                   fill={unknown ? phonemePalette.unknownFill : rest ? phonemePalette.restFill : cell.dragging ? phonemePalette.voiceDraggingFill : phonemePalette.voiceFill}
-                  stroke={unknown ? phonemePalette.unknownBorder : rest ? phonemePalette.restBorder : cell.dragging ? phonemePalette.activeLine : phonemePalette.voiceBorder}
-                  strokeWidth={cell.dragging ? 1.5 : 1}
+                  stroke={editingThis ? phonemePalette.activeLine : unknown ? phonemePalette.unknownBorder : rest ? phonemePalette.restBorder : cell.dragging ? phonemePalette.activeLine : phonemePalette.voiceBorder}
+                  strokeWidth={editingThis || cell.dragging ? 1.5 : 1}
                   dash={rest ? [3, 3] : undefined}
                   listening={false}
                 />
                 {width > 24 && (
                   <Text
-                    text={cell.block.token.replace(/^[a-z]+\//, '')}
+                    text={label}
                     x={from + 2}
                     y={y}
                     width={width - 4}
@@ -1500,12 +1651,12 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
           {!drag && hoverHandleTick !== null && (
             <Line points={[crisp(xOf(hoverHandleTick)), size.h - LANE_H, crisp(xOf(hoverHandleTick)), size.h]} stroke={phonemePalette.hoverLine} strokeWidth={1} listening={false} />
           )}
-          {/* 可拖共享边界手柄：非 locked 相邻块之间（拖拽只做两音素间的时长转移） */}
+          {/* 可拖共享边界手柄：非 locked 边界（无视音符边界，不跨相邻音素） */}
           {studio.views.map((item) =>
             item.blocks.flatMap((block, i) => {
               const right = item.blocks[i + 1];
               const boundary = item.boundaries[i];
-              if (!right || block.locked || right.locked || !boundary || boundary.locked) return [];
+              if (!right || !boundary || boundary.locked) return [];
               const boundaryTick = offset(item.segment.startTick, boundary.positionSec);
               const x = xOf(boundaryTick);
               if (x < LEFT - 2 || x > size.w + 2) return [];
@@ -1531,6 +1682,40 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                   }}
                   onMouseDown={(e) => onLaneDown(e, item.segment.index, item.segment.startTick, i)}
                   onPointerDown={(e) => onLanePointerDown(e, item.segment.index, item.segment.startTick, i)}
+                />,
+              ];
+            }),
+          )}
+          {/* 句首左缘 / 句尾右缘手柄（与首尾垫 SP 转移时长；无垫 SP 的 locked 边缘不画） */}
+          {studio.views.flatMap((item) =>
+            (['head', 'tail'] as const).flatMap((edge) => {
+              const boundary = edge === 'head' ? item.headBoundary : item.tailBoundary;
+              if (!item.blocks.length || !boundary || boundary.locked) return [];
+              const boundaryTick = offset(item.segment.startTick, boundary.positionSec);
+              const x = xOf(boundaryTick);
+              if (x < LEFT - 2 || x > size.w + 2) return [];
+              return [
+                <Rect
+                  key={`edgeHandle${item.segment.index}-${edge}`}
+                  x={x - HANDLE_ZONE / 2}
+                  y={size.h - LANE_H + 1}
+                  width={HANDLE_ZONE}
+                  height={LANE_H - 2}
+                  fill="transparent"
+                  onMouseEnter={(e) => {
+                    e.cancelBubble = true;
+                    if (dragRef.current) return;
+                    setHoverHandleTick(boundaryTick);
+                    const stage = e.target.getStage();
+                    if (stage) stage.container().style.cursor = 'col-resize';
+                  }}
+                  onMouseLeave={(e) => {
+                    setHoverHandleTick(null);
+                    const stage = e.target.getStage();
+                    if (stage) stage.container().style.cursor = baseCursor;
+                  }}
+                  onMouseDown={(e) => onLaneEdgeDown(e, item.segment.index, edge)}
+                  onPointerDown={(e) => onLaneEdgePointerDown(e, item.segment.index, edge)}
                 />,
               ];
             }),
@@ -1568,6 +1753,18 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
       {menu && (
         <HotkeysProvider scope={MENU_SCOPE} exclusive>
           <NoteMenu studio={studio} menu={menu} onClose={() => setMenu(null)} />
+        </HotkeysProvider>
+      )}
+      {phonemeEdit && (
+        <HotkeysProvider scope={MENU_SCOPE} exclusive>
+          <PhonemeTokenEditor
+            studio={studio}
+            edit={phonemeEdit}
+            onClose={() => {
+              setPhonemeEdit(null);
+              hostRef.current?.focus();
+            }}
+          />
         </HotkeysProvider>
       )}
       {hint && (
@@ -1677,7 +1874,7 @@ function AnimatedNote({
   );
 }
 
-/** 点击工具的音符操作菜单（画布内 DOM 浮层）：作用于选区——长按/右键的音符未选中时已先聚焦。 */
+/** 音符操作菜单（画布内 DOM 浮层）：作用于选区——右键/长按的音符未选中时已先聚焦。 */
 function NoteMenu({
   studio,
   menu,
@@ -1924,52 +2121,146 @@ function FlashMark({
   return <Rect ref={ref} x={xOf(flash.tick) - 1} y={gridBottom} width={2} height={LANE_H} fill={lineColor} listening={false} />;
 }
 
-/** 歌词 + 拼音覆写（DOM 覆盖层：中文输入法与候选词需要真实 input）。 */
+/** 音素序列右键重写浮层：单框编辑完整 token（含 lang/ 前缀），回车提交、Esc/点外部取消。 */
+function PhonemeTokenEditor({
+  studio,
+  edit,
+  onClose,
+}: {
+  studio: Studio;
+  edit: { carrierId: string; tokenIndex: number; initialToken: string; label: string; x: number; y: number };
+  onClose: () => void;
+}) {
+  const theme = useEditorTheme();
+  const t = theme.tokens;
+  const [draft, setDraft] = useState(edit.initialToken);
+  const [localErr, setLocalErr] = useState('');
+  const [attempted, setAttempted] = useState(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent): void => {
+      if (e.target instanceof HTMLElement && e.target.closest('[data-phoneme-editor]')) return;
+      onClose();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [onClose]);
+
+  useHotkey('Escape', onClose);
+
+  const commit = (): void => {
+    const clean = draft.trim();
+    if (!clean || /\s/.test(clean) || !splitPhonemeTokenPrefix(clean).name) {
+      setLocalErr('格式：音素 或 lang/音素（不含空格）');
+      return;
+    }
+    if (clean === edit.initialToken) {
+      onClose();
+      return;
+    }
+    setAttempted(true);
+    if (studio.rewritePhoneme(edit.carrierId, edit.tokenIndex, clean)) {
+      onClose();
+    }
+  };
+
+  const errorText = localErr || (attempted ? studio.error || '重写未应用' : '');
+
+  return (
+    <div
+      data-phoneme-editor
+      style={{
+        position: 'absolute',
+        left: edit.x,
+        top: edit.y,
+        zIndex: 11,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+        width: 228,
+        padding: 8,
+        background: withAlpha(t.popup, 0.97),
+        border: `1px solid ${t.border}`,
+        borderRadius: 4,
+        boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: t.textSecondary, fontFamily: EDITOR_FONTS.sans }}>
+        <span>重写音素</span>
+        <span style={{ fontFamily: EDITOR_FONTS.mono }}>{edit.label}</span>
+      </div>
+      <input
+        ref={inputRef}
+        value={draft}
+        maxLength={64}
+        placeholder="en/h 或 h"
+        onChange={(e) => {
+          setDraft(e.target.value);
+          setLocalErr('');
+          setAttempted(false);
+        }}
+        onKeyDown={(e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') commit();
+          else if (e.key === 'Escape') onClose();
+        }}
+        style={{ height: 26, padding: '0 8px', fontSize: 12, background: t.input, color: t.text, border: `1px solid ${errorText ? t.statusError : t.border}`, borderRadius: 3, outline: 'none', fontFamily: EDITOR_FONTS.mono }}
+      />
+      {errorText ? (
+        <div style={{ fontSize: 10, color: t.statusError, fontFamily: EDITOR_FONTS.sans }}>{errorText}</div>
+      ) : (
+        <div style={{ fontSize: 10, color: t.textSecondary, fontFamily: EDITOR_FONTS.sans }}>
+          可带语言前缀（如 en/h）；留空前缀则随单元语言 · 回车确认 / Esc 取消
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 4 }}>
+        <MenuButton primary flex={1} textAlign="center" onClick={commit}>确认</MenuButton>
+        <MenuButton flex={1} textAlign="center" onClick={onClose}>取消</MenuButton>
+      </div>
+    </div>
+  );
+}
+
+/** 歌词编辑（DOM 覆盖层：中文输入法需要真实 input）；双击音符或右键菜单打开，发音/音素修改移至音素序列。 */
 function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: number; top: number; refocus: () => void }) {
   const theme = useEditorTheme();
   const t = theme.tokens;
   const editing = studio.editing;
   const note = editing ? studio.notes.find((item) => item.id === editing.id) : undefined;
   const [lyric, setLyric] = useState(note?.lyric ?? '');
-  const [pinyin, setPinyin] = useState(note?.pinyin ?? '');
   const lastId = useRef<string | null>(null);
   const lyricRef = useRef<HTMLInputElement | null>(null);
-  const pinyinRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (lastId.current === editing?.id) return;
     lastId.current = editing?.id ?? null;
     setLyric(note?.lyric ?? '');
-    setPinyin(note?.pinyin ?? '');
-  }, [editing?.id, note?.lyric, note?.pinyin]);
+  }, [editing?.id, note?.lyric]);
 
-  // 哪个框在待输入由 editing.field 决定；回车移动到相邻音符，Tab 切到拼音覆写
   useEffect(() => {
     if (!editing) return;
-    if (editing.field === 'pinyin') pinyinRef.current?.focus();
-    else lyricRef.current?.focus();
+    lyricRef.current?.focus();
   }, [editing?.id, editing?.field]);
 
   if (!editing || !note) return null;
-  const candidates = studio.candidatesOf(lyric).filter((item) => item && item !== pinyin).slice(0, 6);
-  const unknown = studio.syllableByNote.get(note.id)?.unknown;
 
   const save = (backwards = false): void => {
-    if (lyric !== note.lyric) {
-      studio.patchText(note.id, lyric, pinyin !== note.pinyin ? pinyin : undefined);
-    } else if (pinyin !== note.pinyin) {
-      studio.patchPinyin(note.id, pinyin);
-    }
+    if (lyric !== note.lyric) studio.patchText(note.id, lyric);
     studio.advanceEditing(note.id, backwards);
   };
-
-  const field: CSSProperties = { height: 24, width: 58, padding: '0 6px', fontSize: 12, background: t.input, color: t.text, border: `1px solid ${unknown ? t.statusError : t.border}`, borderRadius: 4, outline: 'none', fontFamily: EDITOR_FONTS.sans };
-  const caption: CSSProperties = { fontSize: 10, color: t.textSecondary, textAlign: 'center', marginTop: 3, fontFamily: EDITOR_FONTS.sans };
 
   return (
     <div
       data-lyric-editor
-      style={{ position: 'absolute', left, top, zIndex: 4, display: 'flex', gap: 6, alignItems: 'flex-start', background: withAlpha(t.popup, 0.97), border: `1px solid ${t.border}`, padding: 6, borderRadius: 6, boxShadow: '0 4px 14px rgba(0,0,0,0.4)' }}
+      style={{ position: 'absolute', left, top, zIndex: 4, display: 'flex', background: withAlpha(t.popup, 0.97), border: `1px solid ${t.border}`, padding: 6, borderRadius: 4, boxShadow: '0 4px 14px rgba(0,0,0,0.4)' }}
       onMouseDown={(e) => e.stopPropagation()}
     >
       <div>
@@ -1982,56 +2273,15 @@ function LyricEditor({ studio, left, top, refocus }: { studio: Studio; left: num
           onKeyDown={(e) => {
             e.stopPropagation();
             if (e.key === 'Enter') save(e.shiftKey);
-            else if (e.key === 'Tab') {
-              e.preventDefault();
-              pinyinRef.current?.focus();
-            } else if (e.key === 'Escape') {
+            else if (e.key === 'Escape') {
               studio.setEditing(null);
               refocus();
             }
           }}
-          style={{ ...field, textAlign: 'center', width: 44 }}
+          style={{ height: 24, width: 56, padding: '0 6px', fontSize: 12, textAlign: 'center', background: t.input, color: t.text, border: `1px solid ${t.border}`, borderRadius: 4, outline: 'none', fontFamily: EDITOR_FONTS.sans }}
         />
-        <div style={caption}>歌词</div>
+        <div style={{ fontSize: 10, color: t.textSecondary, textAlign: 'center', marginTop: 3, fontFamily: EDITOR_FONTS.sans }}>歌词</div>
       </div>
-      <div>
-        <input
-          ref={pinyinRef}
-          value={pinyin}
-          placeholder="ni"
-          onChange={(e) => setPinyin(e.target.value)}
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === 'Enter') save(e.shiftKey);
-            else if (e.key === 'Tab' && e.shiftKey) {
-              e.preventDefault();
-              lyricRef.current?.focus();
-            } else if (e.key === 'Escape') {
-              studio.setEditing(null);
-              refocus();
-            }
-          }}
-          style={{ ...field, fontFamily: EDITOR_FONTS.mono }}
-        />
-        <div style={caption}>{unknown ? '未解析 · 必填覆写' : '发音覆写'}</div>
-      </div>
-      {candidates.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-          {candidates.map((item) => (
-            <button
-              key={item}
-              type="button"
-              onClick={() => {
-                setPinyin(item);
-                studio.patchPinyin(note.id, item);
-              }}
-              style={{ height: 20, fontSize: 11, padding: '0 6px', background: t.raised, color: t.text, border: `1px solid ${t.borderSubtle}`, borderRadius: 4, cursor: 'pointer', fontFamily: EDITOR_FONTS.mono }}
-            >
-              {item}
-            </button>
-          ))}
-        </div>
-      )}
     </div>
   );
 }

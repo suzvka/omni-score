@@ -32,6 +32,9 @@ interface VocalTrack {
   notes: StudioNote[];
   /** 参数曲线：所有曲线共享 tick 网格 { stepTick, curves: { id, values }[] } */
   curves: VocalCurves;
+  /** 显式音素序列边界位置：键 = 段首音符 id（segmentPhonemeSequenceKey），值 = N+1 个相对 segment.startSec 的秒位置（N = 未垫音素块数）。
+   * 存在时序列是最高权限真相：音素 i 时长 = positions[i+1] - positions[i]，覆盖 syllable.automation/user 与音符时长预算。 */
+  phonemeSequences?: Record<string, number[]>;
 }
 
 interface AudioTrack {
@@ -77,8 +80,11 @@ interface PhonemeUserLayer {
 - 参数曲线 `VocalCurves` 的网格点数由各曲线 `values.length` 推导（`curveGridLength`），持久化结构中不再单独存 `length`。
 - `resolveTimeline` 会剔除重叠音符、补空隙休止，再经 `splitSegments` 切成无绝对位置的渲染段。
 - `buildSegmentPayload` 产出纯契约载荷（`syllables` / `members` / `unknown` / `effective` / `headPadSeconds` / `tailPadSeconds` / `curves`），不含任何合成协议字段；UI 派生视图 `groups` / `blocks` 由 `groupViews` / `phonemeBlocks` 单独计算（React 层挂在 `SegmentView` 上），不参与默认指纹。
-- 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：宿主组装逐音素 state 时调用 `buildPhrasePhonemeLayout(segment.notes, payload)`，内部按 DS 词（韵母开词、声母随前词）分组，使头 SP 词收首声母、韵母精确落在主音符拍点，且逐词音素时长之和等于该词音符预算。钢琴窗默认音素条 `phrasePhonemeBlocks`（及编辑器 `views[].blocks`/`boundaries` 同源函数 `phrasePhonemeLane`）与渲染端 `layout.phonemeDurations` 严格同源（未垫音素块 1:1 对应 `payload.syllables`）：无用户偏移时走 DS 词基线（首声母 `startSec < 0` 在音符起点前、韵母起点对齐音符拍点）；有用户偏移时直接在扁平时间线上叠加，非休止相邻边界（含声母｜韵母、跨音节与休止两侧边界）全部可自由拖动。边界拖拽由 `planPhraseBoundaryOffset` 换算为用户层偏移（`'0'..` / `'next'` / `'head'`），松手落点与预览一致且只转移相邻两音素时长、不动其余块，总时长严格守恒。要让拍点前声母真正被播出来，宿主渲染返回波形应保留头边距（裁尾边距即可），并在 `SegmentRenderResult` 返回 `offsetSec: -headPadSeconds`（缺省 `0` 向后兼容已裁好段体的宿主），编辑器排程与导出会按 `startSec + offsetSec` 落位；时长预测结果用 `trimEdgePhonemes` 去掉每侧一个边距 SP。
+- 乐句首尾默认补 100ms SP 边距（首尾本身已是休止则不补）：未编辑段默认走 DS 词（韵母开词、声母随前词）基线，声母落在拍点前、韵母对齐音符起点；`phrasePhonemeBlocks` / `phrasePhonemeLane` 与 `buildPhrasePhonemeLayout` 的 `layout.phonemeDurations` 严格同源（未垫块 1:1 对应 `payload.syllables` 扁平音素）。**一旦拖动任意边界或重写音素，序列本身成为最高权限真相**：编辑器把整段 N+1 个边界位置（`[首外缘, ...内部边界, 末外缘]`，相对 `segment.startSec` 秒）写入 `VocalTrack.phonemeSequences[段首音符id]`，并由 `buildSegmentPayloadDetailed` 透传为 `payload.sequencePositions`、`payload.effective` 改写为相邻位置差。此后：① 音素时长严格 = 相邻位置差，不再做 `unitSeconds` 归一化、DS 权重重分配或 `user.offsets` 比例叠加；② 序列总时长（末右缘 − 首左缘）自由伸缩，可跨出段音符区间伸入句间空隙；③ 写入时同步把各音节分到的序列时长覆写到 `syllable.automation.durations` 并清除 `syllable.user` 旧比例偏移（`setPhonemeSequencePositions` 一步原子完成，兼容 `.osr` 序列化与撤销）；④ 所有内部相邻音素边界（含两侧都是休止的边界）`locked = false`，`min/maxPositionSec` 只由左右相邻边界 ± 最小间距约束。
+- 首尾外缘与邻句边界：句首首音素左缘 `headBoundary`（`positionSec = blocks[0].startSec`）与句尾末音素右缘 `tailBoundary`（`positionSec` = 末块右端）恒可拖（有音素块即解锁，不再要求存在垫片 SP）。纯函数 `phrasePhonemeLane` 接受 `headMinPositionSec` / `tailMaxPositionSec`（段相对秒）作为外缘极限；编辑器 `views` 自动用**上一句序列末端位置**（或全局时间 0）与**下一句序列起点位置**填充这两个极限——外缘可跨越大段句间静音自由伸缩，直到撞上相邻句序列的边界即停，任意两句序列永不重叠。拖外缘只改变首/末一个音素的时长，其余所有块位置与时长不动。
+- 宿主渲染对齐（重要）：显式 `sequencePositions` 存在时，`layout.phonemeDurations` 为 `[头垫SP, ...序列音素时长, 尾垫SP]`，`layout.headPadSeconds` 表示音频起点相对段起点的负偏移量（`offsetSec` 用 `-layout.headPadSeconds`），使第一个未垫音素在波形时间轴上精确落在 `segment.startSec + positions[0]`；`layout.notes` 各音符 `duration` 之和与 `Σ layout.phonemeDurations` 严格相等。宿主若按段音符总时长截齐波形或强校验 `Σ payload.effective == 段音符总秒`，需改为按序列跨度处理（详见包根外 CouplingRecord 与 `SegmentRenderResult.offsetSec` 约定）。旧 `planPhraseBoundaryPositions` / `planPhraseBoundaryOffset` / `planPhraseAllBoundaryPositions` 仅作为未显式序列的兼容换算函数保留。
 - 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
+- 音符与音素编辑入口分工：**双击音符**只弹出「歌词」单框编辑（不再含发音覆写/候选拼音，拼音覆写仍可经 `patchPinyin` 等 API 写入）；**底部音素序列右键非休止实音块**弹出单音素重写浮层（编辑完整 token，如 `en/h`，删掉 `en/` 前缀则回退单元语言），`studio.rewritePhoneme(carrierId, tokenIndex, nextToken)` 提交并保持当前所有音素时长与首尾外缘位置不变（写入显式序列位置固化，一次撤销）。SP 休止与合成休止块不可右键重写。音素标签用 `phonemeDisplayLabel(token, unitLanguage)` 智能显隐前缀：前缀缺省或与单元语言一致只显本体，否则显 `lang/本体`。
 - 音符吸附：不再提供固定档位下拉，只保留自动吸附开关（工具栏“吸附”按钮或快捷键 `Q`）。开启时（`view.snapEnabled = true`）吸附分母 `view.snap` 由 `autoSnapDivision(pxPerTick, ticksPerBeat)` 随缩放自动维护：取屏幕上间距不小于 `AUTO_SNAP_MIN_PX`（12px）的最细时值网格，网格细分线阈值同步为 12px，所见网格即吸附步长；关闭时 `view.snap = 0`（自由移动）。`cycleSnap()` 保留原名但语义改为开关切换。
 
 ### 结构化音节与三层音素时长
@@ -93,17 +99,19 @@ interface PhonemeUserLayer {
 | 编辑层 | `syllable.automation = { durations, signature }` | 绝对秒数组 + token/显式语言签名；签名失配失效回原始层；宿主重写不自动清用户层 |
 | 用户层 | `syllable.user = { offsets, signature }` | 稀疏边界位移比例（偏移秒 / 左侧单元当前 `unitSeconds`）；音节内部边界只转移相邻音素，跨音节键 `'next'` 只改相邻两音素 |
 
-段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`，保证段内总时长严格守恒、所有时长有限非负，并返回计划时间线上的边界元数据与下层基准 `baseEffective`；编辑器音素行与渲染逐音素时长的展示、拖拽统一由扁平时间线的 `buildPhrasePhonemeLayout` / `phrasePhonemeLane` / `planPhraseBoundaryOffset` 承接（仅相邻两休止块之间的边界锁定）。
+段级规划器 `planPhonemeDurations(units)` 先按当前单元时值归一化各单元下层基准，再把用户边界位移叠加到绝对位置，左到右单调投影到最小音素时长走廊 `m = min(0.01, T / N)`。优先级从高到低：**显式序列边界位置 `VocalTrack.phonemeSequences`（`payload.sequencePositions`）> 用户层 `user.offsets` > 编辑层 `automation.durations` > 原始层 `unitSeconds` 预算**；存在 `payload.sequencePositions` 时 `effective` 直接取相邻位置差，`userOffsets` 置空，`mergeShortRestUnits` 不再合并掉任何序列块，`buildPhrasePhonemeLayout` / `phrasePhonemeLane` 全部按位置数组直接铺排。
 
-短内部休止合并（纯函数，用于渲染 `state` 契约）：`isShortInteriorRest(durationSec, hasLeftNote, hasRightNote)` 与 `SHORT_REST_MERGE_SECONDS`（`0.2`）定义「左右紧邻非休止音符、自身 `< 0.2s`」口径；`mergeShortRestUnits(notes, payload)` 把满足条件的纯 `SP` 休止并入前一音符（`durSec` 与 `endTick` 同步顺延），从 `members` / `syllables` 剔除对应单元，其 `effective` / `baseEffective` 预算并入前一保留单元末音素，并同步过滤等长的 `userOffsets`（首尾休止、`AP`、相邻其他休止不动）。`buildPhrasePhonemeLayout(notes, payload, { mergeShortRests: true })` 在布局前自动执行该合并，默认 `false`。**渲染与预测必须区分**：`predictDurations` 链路不要合并（保持 `mergeShortRests: false`），否则返回的逐音素时长不再与未合并的 `payload.syllables` 扁平音素 1:1；编辑器 UI 音素条 `phrasePhonemeLane` / `phrasePhonemeBlocks` 始终按未合并视图构建。
+短内部休止合并（纯函数，用于渲染 `state` 契约）：`isShortInteriorRest(durationSec, hasLeftNote, hasRightNote)` 与 `SHORT_REST_MERGE_SECONDS`（`0.2`）定义「左右紧邻非休止音符、自身 `< 0.2s`」口径；`mergeShortRestUnits(notes, payload)` 把满足条件的纯 `SP` 休止并入前一音符（`durSec` 与 `endTick` 同步顺延），从 `members` / `syllables` 剔除对应单元，其 `effective` / `baseEffective` 预算并入前一保留单元末音素，并同步过滤等长的 `userOffsets`（首尾休止、`AP`、相邻其他休止不动）。`buildPhrasePhonemeLayout(notes, payload, { mergeShortRests: true })` 在布局前自动执行该合并，默认 `false`（`payload.sequencePositions` 存在时跳过合并以保护序列块数与位置一一对应）。**渲染与预测必须区分**：`predictDurations` 链路不要合并（保持 `mergeShortRests: false`），否则返回的逐音素时长不再与未合并的 `payload.syllables` 扁平音素 1:1；编辑器 UI 音素条 `phrasePhonemeLane` / `phrasePhonemeBlocks` 始终按未合并视图构建。
 
 宿主/工具写接口（均为纯函数）：
 
 - `applySyllableUnits(doc, inputs, trackId?)`：批量写入 `{ noteIds, phonemes, language?, label? }`，写入组首载体；校验非空 token、同组、完整覆盖连续拖音组；签名不变保留有效编辑/用户层，首音素或显式语言变化时清理前一相邻单元的 `'next'` 偏移。
 - `applyAutomationDurations(doc, slices, trackId?)`：写 `{ carrierId, durations, signature? }` 到编辑层；整批原子校验（长度、有限非负、总和 > 0、签名匹配），保留用户层。
 - `setUserBoundaryOffsets(doc, edits, trackId?)`：稀疏写 `{ carrierId, key, offsetRatio }`；`null` 或绝对值 `< 1e-12` 删除键；拒绝越界键和非有限值。
+- `setPhonemeSequencePositions(doc, key, positions, trackId?, unitSync?)`：写入（`positions = null` 时删除）`VocalTrack.phonemeSequences[key]`（校验长度 >= 2、有限、相邻差 >= 1e-4）；`unitSync` 传入 `{ carrierId, durations }[]` 时同步覆写对应载体 `syllable.automation.durations` 并删除 `syllable.user`，保证乐谱内的音素时长记录与序列真相一致。
 - `clearUserPhonemeOffsets(doc, carrierIds?, trackId?)`：显式重置用户层，不影响编辑层。
 - `phonemeUnitSignature(phonemes, language?)`：确定性 token/显式语言签名。
+- `rewriteGroupPhonemeToken(doc, { carrierId, tokenIndex, token, basePhonemes?, language?, automationDurations? }, trackId?)`：纯函数替换指定非休止载体的一个音素 token（不改个数、不改已有 `syllable.language`，支持 `lang/` 前缀）；自动重签保留有效 `automation` / `user` 层（或按 `automationDurations` 写入新编辑层），供调用方随后做整段位置恢复；非法 token（空、含空白、本体为空）或纯休止载体抛错。配套的 `splitPhonemeTokenPrefix` / `phonemeDisplayLabel` 统一前缀解析与标签显隐规则。
 
 直接传音素示例：
 
@@ -223,7 +231,14 @@ export default function Page() {
   - `readonly`：只读曲线，可显示但不接收画笔写入；
   - `readValues(studio)`：自定义采样读取（返回 `{ stepTick, values }` 或 `null`，不填则读绑定的 `track.curves` 曲线）；
   - `onPaintLine(points, studio)`：自定义画笔提交（松手一次调用，不填则写绑定的曲线并走内置撤销栈）；
-  - `render(ctx)`：自定义 Konva 绘制内容（不填则用内置折线/锚点渲染采样）。
+  - `render(ctx)`：自定义 Konva 绘制内容（不填则用内置折线/锚点渲染采样）；
+  - `visibility`：基于时间轴的显示/隐藏策略（缺省常显，详见下文「时间轴显隐策略与发声位置」）。
+
+- **时间轴显隐策略与发声位置**：
+  - `CurveWindowSpec.visibility` 类型为 `CurveVisibilityPolicy`：`{ type: 'sounding' }`（仅在发声区间显示）、`{ type: 'intervals'; intervals }`（仅在给定 tick 区间显示）或函数 `(ctx: { studio, soundingIntervals }) => TickInterval[]`（自定义返回可见区间集合）。策略挂在子窗口定义上，无论作为叠加层画在钢琴窗（`PianoRoll` 路径）还是作为成员显示在纯曲线组（`CurveStage` 路径）都一致生效；同一策略只控制显示，不修改曲线数据、不拦截画笔写入或手笔预览。
+  - **发声位置（不落盘，实时派生）**：`studio.soundingIntervals` 返回当前人声轨升序互不相交的 `{ from, to }[]`（tick 区间），由当前 `views[].blocks` 中 `!block.rest` 且 `!isPhrasePauseToken(block.token)`（裸 `SP`/`AP` 及 `lang/SP`、`lang/AP` 等前缀形式均排除）的音素块换算合并而成；换算基准与画布音素块一致（`segment.startTick + secToTick(block.startSec, tempo, ppq)`），拖动音素边界/外缘、改音素 token 后即时重算。纯函数 `soundingTickIntervalsFromSegments(segments, tempo, ticksPerBeat)` 与 `TickInterval` 类型从核心包根导出。
+  - 内置默认折线与锚点（`CurveWindowContent`）在可见区间之外完全断开留空，并在区间起止边缘按相邻采样值线性插值收口（不跨静音空隙连线，断点不偏移一个 `stepTick`）。自定义 `render(ctx)` 可通过 `ctx.visibleIntervals`（`null` = 常显，数组 = 可见区间）自行消费；配套纯工具 `resolveCurveVisibleIntervals`、`clipPointsToTickIntervals`、`isTickInIntervals` 已从 `@yungui/omni-score/react` 导出。
+  - 示例：让旋律组里的 `pitch` 子窗口只在发声部分显示音高曲线——在 `curveWindows` 给该曲线窗口加 `visibility: { type: 'sounding' }`（playground 的 `pitch` 即按此配置）。
 - `windowGroups`：窗口分组的下拉列表（`WindowGroup[]`：`id` / `label` / `windowIds` / `mainWindowId`）。`windowIds` 为分组包含的全部窗口 id（`PIANO_ROLL_WINDOW_ID` 或曲线窗口 id），`mainWindowId` 为主窗口——仅表示“当该分组被展示时默认提供信息（默认焦点）的窗口”；首项分组作为初始前台分组。未传时自动派生为“音符窗分组（含 `defaultOverlayOn` 曲线）+ 每个曲线窗口各一组”。
 - `restSplitSeconds`：断段休止阈值（秒），缺省 `0.2`。
 - `storagePrefix`：本地偏好键前缀（预渲染开关），缺省 `omni-score`。
@@ -232,7 +247,7 @@ export default function Page() {
 ### 窗口分组与焦点
 
 - 人声轨主画布以**窗口分组（`WindowGroup`）**为单位在前台展示；`mainWindowId` 只在分组被展示时决定默认提供信息（默认焦点）的窗口，不赋予持久的层级特权。
-- 分组已经在前台时，组内 `windowIds` 的全部窗口同时展示在同一画布上，**不区分主窗口和子窗口，只有焦点和非焦点**：没有任何单独的显隐开关，也不改变组成员。
+- 分组已经在前台时，组内 `windowIds` 的全部窗口同时展示在同一画布上，**不区分主窗口和子窗口，只有焦点和非焦点**：没有单独的窗口级开关，也不改变组成员（子窗口自身若配置了 `CurveWindowSpec.visibility` 时间轴策略，则在策略允许的时间段内显示内容）。
 - `TrackBar` 与 `PianoOverview` 之间在人声轨下常驻 32px 高的窗口工具栏：最左边是分组菜单按钮（显示当前分组名），点击展开下拉列表切换前台分组（点击外部或 Esc 收起）。紧邻菜单按钮右侧平铺当前分组的全部窗口 chip（如旋律组为 `音符` `音高`，唱法组为 `能量` `气声`），点击 chip 将焦点切到对应窗口。主画布下方不再挂载底部参数 CurveLane。
 - 不透明度统一为：**焦点窗口内容层 0.95（95%），所有非焦点窗口内容层 0.4（40%）**（常量 `FOCUS_OPACITY` / `BLUR_OPACITY`，见 `src/react/window-layers.ts`）；背景网格、琴键、标尺、左侧值轴与播放头不参与淡化。
 - 画布左键画笔/编辑手势只作用于当前焦点窗口（焦点在曲线成员时通过手势接管避免误改音符；`readonly: true` 的曲线聚焦时不写入数据也不改音符）。
