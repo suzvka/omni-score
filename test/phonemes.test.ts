@@ -778,7 +778,7 @@ describe('歌词覆写与拼音兼容字段（纯 doc-op）', () => {
     ]);
     const lyricNext = setLyric(doc, 'a', ' 你好呀 ');
     expect(notesOf(lyricNext)[0]).toMatchObject({ lyric: '你好呀', pinyin: '' });
-    expect(notesOf(lyricNext)[0].syllable?.phonemes).toEqual(['SP']);
+    expect(notesOf(lyricNext)[0].syllable).toBeUndefined();
     expect(notesOf(lyricNext)[1]!.syllable).toEqual({ phonemes: ['stale'] });
 
     const pinyinNext = setPinyin(doc, 'a', ' HAO ');

@@ -85,7 +85,7 @@ interface PhonemeUserLayer {
 - 宿主渲染对齐（重要）：显式 `sequencePositions` 存在时，`layout.phonemeDurations` 为 `[头垫SP, ...序列音素时长, 尾垫SP]`，`layout.headPadSeconds` 表示音频起点相对段起点的负偏移量（`offsetSec` 用 `-layout.headPadSeconds`），使第一个未垫音素在波形时间轴上精确落在 `segment.startSec + positions[0]`；`layout.notes` 各音符 `duration` 之和与 `Σ layout.phonemeDurations` 严格相等。宿主若按段音符总时长截齐波形或强校验 `Σ payload.effective == 段音符总秒`，需改为按序列跨度处理（详见包根外 CouplingRecord 与 `SegmentRenderResult.offsetSec` 约定）。旧 `planPhraseBoundaryPositions` / `planPhraseBoundaryOffset` / `planPhraseAllBoundaryPositions` 仅作为未显式序列的兼容换算函数保留。
 - 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
 - 音符与音素单向链接（音符级链接组件 `src/core/note-syllable-link.ts`）：人声轨**一音符一音节**，`groupId` 仅作拖音分组标签（`mergeSelection`/`splitSelection` 只改分组信息、`slurGroupsOf` 查询分组），`groupId` 不合并音节也不清空成员歌词。
-  1. **创建音符**（`addNotes` / `createNote`）同步创建 `syllable` 并写入 `phonemeSequences` 初始边界：音节总跨度等于音符起止区间、内部音素均分（resolver 未命中用 `SP` 兜底并标 `unknown: true`）。
+  1. **创建音符**（`addNotes` / `createNote`）为非空歌词同步创建 `syllable` 并写入 `phonemeSequences` 初始边界：音节总跨度等于音符起止区间、内部音素均分。空歌词保持休止（`rest=true`，不写 `syllable`）；resolver 未命中时也不把占位 `SP` 落盘到 `note.syllable`（payload 内用 `SP` 占位并标 `unknown` 驱动红标提示），由段构建每次动态 `resolve`，词典就绪/语言切换后自动命中恢复。
   2. 创建后音素时长可自由拖边界调整；改音符 `length` **不改变音素时长**；改音符 `start` 使其音节所有边界**刚性平移**而内部时长不变。
   3. **删除音符**连带删除其音节音素，其余音节的每个音素位置不变，空隙按时间轴规则补休止 SP（超断段阈值则分段）并清理孤儿序列 key。
   4. **覆写歌词（音节文本）**（`setLyric`/`fillLyrics`/`patchText`）只重建目标音符音节并把其序列区间重置为 `[音符起点, 音符终点]` 均分（共享边界处只触及相邻那一个共享点，邻居内部边界不动）；`setPinyin` 只写兼容字段不动音节。`setTempo` 之外的缩放耦合已移除。
@@ -208,7 +208,7 @@ export default function Page() {
 
 | 方法 | 必需 | 说明 |
 |---|---|---|
-| `lyricInput?(input)` | 否 | 歌词输入钩子：入参 `{ text, noteIds, trackId }`；返回与 `noteIds` 对齐的音节文本数组写入 `lyric` 并重建音节（汉字→拼音宿主可在此转换）；返回 `undefined` 沿用默认输入规则 |
+| `lyricInput?(input)` | 否 | 歌词输入钩子：入参 `{ text, noteIds, trackId }`；返回与 `noteIds` 等长对齐的音节文本数组写入 `lyric` 并重建音节（汉字→拼音宿主可在此转换）；返回 `undefined` 或长度不匹配时沿用默认输入规则 |
 | `resolveSyllable(lyric, pinyin)` | 否 | 同步音节→音素解析（链接组件传音节文本与空拼音）；显式 `syllable.phonemes` 模式下可不提供；未就绪时返回 `unknown: true` 即可 |
 | `pinyinCandidates?(lyric)` | 否 | 多音字候选（歌词编辑器显示） |
 | `prepareVoice?(voiceId, language, report)` | 否 | 声库/词典准备；`voiceId` 或 `language` 变化时调用，上报进度与就绪态 |

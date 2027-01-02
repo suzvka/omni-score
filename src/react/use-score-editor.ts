@@ -743,7 +743,8 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         tailBoundary: { ...view.tailBoundary, maxPositionSec: tailMax },
       };
     });
-  }, [segments, resolve, backend, language, renderConfig, readyStore, activeVocal?.id, activeVocal?.language, activeVocal?.curveLayers, activeVocal?.phonemeSequences]);
+    // voicePrep.ready/entries：未命中音节不落盘 syllable，词典就绪后需重算 payload 解除 unknown 缓存。
+  }, [segments, resolve, backend, language, renderConfig, readyStore, activeVocal?.id, activeVocal?.language, activeVocal?.curveLayers, activeVocal?.phonemeSequences, resolverReady, voicePrep.entries]);
 
   /** 当前人声轨发声位置（tick 区间）：由当前音素块实时派生，排除休止组与 SP/AP 音素。 */
   const soundingIntervals = useMemo(

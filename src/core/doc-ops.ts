@@ -24,6 +24,7 @@ import {
   validUserOffsets,
 } from './phonemes';
 import {
+  SEQ_MIN_STEP_SEC,
   createSyllableForLyric,
   reconcileSyllableSequences,
   type NoteSyllableLinkOptions,
@@ -78,6 +79,46 @@ function startDeltaSec(prevStart: number, nextStart: number, doc: StudioDoc): nu
   return tickToSec(nextStart - prevStart, doc.tempo, doc.ticksPerBeat);
 }
 
+/**
+ * 仅把“非空且 resolver 命中”的音节落盘到 note.syllable：
+ * - 空歌词不落盘 → timeline 保持 rest=true（空歌词 = 休止契约）；
+ * - 未命中不落盘 → buildUnits 非显式分支每次动态 resolve，词典就绪/切语言后自动恢复，
+ *   红标 unknown 由段 payload 的 group.unknown 承担；setLyric 重试也不被早退拦截。
+ */
+function resolveLyricSyllable(
+  clean: string,
+  lang: string | undefined,
+  options: NoteSyllableLinkOptions,
+): SyllableSpec | undefined {
+  if (!clean) return undefined;
+  const spec = createSyllableForLyric(clean, lang, options.resolve);
+  return spec.unknown ? undefined : spec;
+}
+
+function lyricNoteWith(
+  note: StudioNote,
+  clean: string,
+  lang: string | undefined,
+  options: NoteSyllableLinkOptions,
+): StudioNote {
+  const syllable = resolveLyricSyllable(clean, lang, options);
+  if (!syllable) {
+    if (!note.syllable && note.lyric === clean && note.pinyin === '') return note;
+    const next: StudioNote = { ...note, lyric: clean, pinyin: '' };
+    delete next.syllable;
+    return next;
+  }
+  return { ...note, lyric: clean, pinyin: '', syllable };
+}
+
+/** 目标歌词状态已无需重写：空歌词且休止（无 syllable），或非空且已有非 unknown 音节。 */
+function lyricSettled(note: StudioNote, clean: string): boolean {
+  if (note.lyric !== clean) return false;
+  return clean
+    ? note.syllable !== undefined && note.syllable.unknown !== true
+    : note.syllable === undefined;
+}
+
 export function addNotes(
   doc: StudioDoc,
   notes: StudioNote[],
@@ -87,20 +128,22 @@ export function addNotes(
   if (!notes.length) return doc;
   const track = requireVocalTrack(doc, trackId);
   const lang = lyricOptions(track, options).language;
-  const added = notes.map((note) => (note.syllable
-    ? note
-    : { ...note, syllable: createSyllableForLyric(note.lyric, lang, options.resolve) }));
+  const added = notes.map((note) => {
+    if (note.syllable) return note;
+    const syllable = resolveLyricSyllable(note.lyric.trim(), lang, options);
+    return syllable ? { ...note, syllable } : note;
+  });
   const nextNotes = [...track.notes, ...added];
   const initIds = new Set(added.map((note) => note.id));
   return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options);
 }
 
-function scaleTempoAutomation(track: VocalTrack, factor: number): VocalTrack {
-  let changed = false;
+function scaleTempoTrack(track: VocalTrack, factor: number): VocalTrack {
+  let notesChanged = false;
   const notes = track.notes.map((note) => {
     const automation = note.syllable?.automation;
     if (!automation) return note;
-    changed = true;
+    notesChanged = true;
     return {
       ...note,
       syllable: {
@@ -112,15 +155,29 @@ function scaleTempoAutomation(track: VocalTrack, factor: number): VocalTrack {
       },
     };
   });
-  return changed ? { ...track, notes } : track;
+  let sequences: Record<string, number[]> | undefined;
+  if (track.phonemeSequences && Object.keys(track.phonemeSequences).length) {
+    sequences = {};
+    for (const [key, positions] of Object.entries(track.phonemeSequences)) {
+      const scaled = positions.map((value) => value * factor);
+      for (let i = 1; i < scaled.length; i += 1) {
+        if (scaled[i]! - scaled[i - 1]! < SEQ_MIN_STEP_SEC) scaled[i] = scaled[i - 1]! + SEQ_MIN_STEP_SEC;
+      }
+      sequences[key] = scaled;
+    }
+  }
+  if (!notesChanged && !sequences) return track;
+  const next: VocalTrack = { ...track, notes };
+  if (sequences) next.phonemeSequences = sequences;
+  return next;
 }
 
-/** 曲速（BPM）：tick↔秒换算的全局基数；编辑层绝对秒按 oldTempo/newTempo 等比缩放，用户层比例不变。 */
+/** 曲速（BPM）：tick↔秒换算的全局基数；automation 与 phonemeSequences 绝对秒按 oldTempo/newTempo 等比缩放，用户层比例不变。 */
 export function setTempo(doc: StudioDoc, bpm: number): StudioDoc {
   const tempo = Math.round(Math.min(300, Math.max(20, bpm)) * 100) / 100;
   if (!Number.isFinite(tempo) || tempo === doc.tempo) return doc;
   const factor = doc.tempo > 0 && tempo > 0 ? doc.tempo / tempo : 1;
-  const tracks = doc.tracks.map((track) => (track.kind === 'vocal' ? scaleTempoAutomation(track, factor) : track));
+  const tracks = doc.tracks.map((track) => (track.kind === 'vocal' ? scaleTempoTrack(track, factor) : track));
   return { ...doc, tempo, tracks };
 }
 
@@ -151,13 +208,13 @@ export function patchNotes(
   let changed = false;
   const nextNotes = track.notes.map((note) => {
     if (!ids.has(note.id)) return note;
-    const next = { ...note, ...patch };
+    let next: StudioNote = { ...note, ...patch };
     const lyricChanged = patch.lyric !== undefined && patch.lyric !== note.lyric;
     if (patch.lyric !== undefined && lyricChanged) {
-      next.pinyin = '';
-      next.syllable = createSyllableForLyric(next.lyric, lang, options.resolve);
+      next = lyricNoteWith(next, next.lyric.trim(), lang, options);
       initIds.add(note.id);
-    } else if (patch.syllable !== undefined) {
+    } else if (patch.syllable !== undefined
+      && (!note.syllable || note.syllable.phonemes.length !== patch.syllable.phonemes.length)) {
       initIds.add(note.id);
     }
     if (next.start !== note.start) {
@@ -268,10 +325,10 @@ export function setLyric(
   const clean = lyric.trim();
   const track = requireVocalTrack(doc, trackId);
   const target = track.notes.find((note) => note.id === id);
-  if (!target || (target.lyric === clean && target.syllable)) return doc;
+  if (!target || lyricSettled(target, clean)) return doc;
   const lang = lyricOptions(track, options).language;
   const nextNotes = track.notes.map((note) => (note.id === id
-    ? { ...note, lyric: clean, pinyin: '', syllable: createSyllableForLyric(clean, lang, options.resolve) }
+    ? lyricNoteWith(note, clean, lang, options)
     : note));
   return reconcileSyllableSequences(doc, nextNotes, track.id, new Set([id]), options);
 }
@@ -295,9 +352,9 @@ export function fillLyrics(
   const initIds = new Set<string>();
   const nextNotes = track.notes.map((note) => {
     const lyric = byId.get(note.id);
-    if (lyric === undefined || (note.lyric === lyric && note.syllable)) return note;
+    if (lyric === undefined || lyricSettled(note, lyric)) return note;
     initIds.add(note.id);
-    return { ...note, lyric, pinyin: '', syllable: createSyllableForLyric(lyric, lang, options.resolve) };
+    return lyricNoteWith(note, lyric, lang, options);
   });
   if (!initIds.size) return doc;
   return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options);

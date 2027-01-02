@@ -142,11 +142,14 @@ describe('规则 1：音符创建同步创建位置与时长相等的音节', ()
     assertCleanSequences(doc);
   });
 
-  it('G2P 未命中时仍创建绑定音节（SP 兜底 + unknown 标记）且位置时长等于音符', () => {
+  it('G2P 未命中时不把占位 SP 落盘到 syllable，payload 仍标 unknown 且区间等于音符', () => {
     const doc = addNotes(studioDoc(), [mk('u', 0, 480, '未知')], TRACK_ID, { resolve: resolver });
     const note = findVocalTrack(doc, TRACK_ID)!.notes[0]!;
-    expect(note.syllable?.phonemes).toEqual([REST_PHONEME]);
-    expect(note.syllable?.unknown).toBe(true);
+    expect(note.syllable).toBeUndefined();
+    const lane = readLanes(doc)[0]!;
+    const detailed = buildSegmentPayloadDetailed(lane.segment, resolver);
+    expect(detailed.payload.unknown).toEqual(['未知']);
+    expect(lane.groups.find((g) => g.ids.includes('u'))?.unknown).toBe(true);
     expectIntervalsNear(noteIntervals(doc, 'u'), [[0, 0.5]]);
     assertCleanSequences(doc);
   });
@@ -360,9 +363,8 @@ describe('宿主歌词输入钩子（lyricInput）契约', () => {
     expect(resolveLyricInput(undefined, ' la   la2 ', ['n1', 'n2'], TRACK_ID)).toEqual(['la', 'la2']);
 
     // 经钩子返回的音节可直接进入核心 setLyric 建立音节-音素映射
-    const [syllable] = resolveLyricInput(hanziToSyllable, '你好', ['a'], TRACK_ID);
-    const doc = setLyric(studioDoc(), 'a', syllable ?? '', TRACK_ID, { resolve: resolver });
-    void doc;
+    const [syllable] = resolveLyricInput(hanziToSyllable, '你好', ['a', 'b'], TRACK_ID);
+    expect(syllable).toBe('ni');
     const bound = setLyric(studioDoc(mk('a', 0, 480, '旧')), 'a', syllable!, TRACK_ID, {
       resolve: (s) => ({ pinyin: s, tokens: s === 'ni' ? ['n', 'i'] : ['SP'], unknown: s !== 'ni' }),
     });

@@ -590,9 +590,9 @@ describe('doc operations', () => {
     );
     const next = fillLyrics(doc, new Set([a.id, b.id, c.id]), [' 很好 ', '呵']);
     expect(notesOf(next).find((n) => n.id === a.id)).toMatchObject({ lyric: '很好', pinyin: '' });
-    expect(notesOf(next).find((n) => n.id === a.id)!.syllable?.phonemes).toEqual(['SP']);
+    expect(notesOf(next).find((n) => n.id === a.id)!.syllable).toBeUndefined();
     expect(notesOf(next).find((n) => n.id === b.id)).toMatchObject({ lyric: '呵', pinyin: '' });
-    expect(notesOf(next).find((n) => n.id === b.id)!.syllable?.phonemes).toEqual(['SP']);
+    expect(notesOf(next).find((n) => n.id === b.id)!.syllable).toBeUndefined();
     expect(notesOf(next).find((n) => n.id === c.id)).toMatchObject({ lyric: '留', pinyin: '' });
     expect(notesOf(next).find((n) => n.id === c.id)!.syllable).toBeUndefined();
   });
