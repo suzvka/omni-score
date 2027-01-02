@@ -9,8 +9,9 @@ export { default as PianoRoll } from './PianoRoll';
 export { default as PianoOverview } from './PianoOverview';
 export type { PianoOverviewProps } from './PianoOverview';
 export { default as TrackBar } from './TrackBar';
+export type { TrackBarProps } from './TrackBar';
 export { default as CurveStage } from './CurveStage';
-export type { CurveStageProps } from './CurveStage';
+export type { CurveStageProps, CurveStageItem } from './CurveStage';
 export { default as WindowBar } from './WindowBar';
 export type { WindowBarProps, WindowBarItem } from './WindowBar';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
@@ -61,6 +62,10 @@ export type {
   TickInterval,
   CurveWindowContext,
   CurveValuePoint,
+  CurveGroupScope,
+  AudioReadyEvent,
+  AudioReadyPcm,
+  AudioReadyStatus,
   PianoOverlayContext,
   PianoOverlaySpec,
   GesturePoint,

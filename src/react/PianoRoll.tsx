@@ -19,6 +19,7 @@ import type { Studio } from './use-score-editor';
 import { AUTO_SNAP_MIN_PX } from './snap-grid';
 import { NOTE_RESIZE_ZONE_PX, canStartNoteResize, type CanvasGestureHandler, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec } from './types';
 import type { PhonemeBlock } from '../core/segment';
+import type { AudioReadyStatus } from '../core/audio-ready';
 import { phonemeDisplayLabel, splitPhonemeTokenPrefix } from '../core/phoneme-token';
 import { secToTick, tickToSec } from '../core/timeline';
 import { CANVAS_SHORTCUTS, RESERVED_HOTKEYS, canvasShortcutRowOptions, type CanvasShortcutId } from './shortcuts';
@@ -1235,12 +1236,8 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
     WebkitTouchCallout: 'none',
     boxShadow: focused ? `inset 0 0 0 1px ${tokens.accentMuted}` : undefined,
   };
-  const statusFillOf = (status: string): string => {
-    if (status === 'ready') return tokens.statusSuccess;
-    if (status === 'rendering') return tokens.accent;
-    if (status === 'queued') return tokens.statusWarning;
-    if (status === 'failed') return tokens.statusError;
-    return tokens.borderSubtle;
+  const audioReadyFillOf = (status: AudioReadyStatus): string => {
+    return status === 'ready' ? tokens.statusSuccess : tokens.statusWarning;
   };
 
   return (
@@ -1560,8 +1557,8 @@ function PianoRollCanvas({ studio, rollRef, overlays, gesture, noteOpacity = 1 }
                 y={RULER_H}
                 width={Math.max(2, to - from)}
                 height={SEG_H}
-                fill={statusFillOf(item.status)}
-                opacity={item.status === 'idle' ? 0.4 : 0.8}
+                fill={audioReadyFillOf(item.audioReady)}
+                opacity={0.8}
               />
             );
           })}

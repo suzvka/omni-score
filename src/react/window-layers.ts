@@ -1,8 +1,7 @@
 /**
  * 窗口分组 / 曲线窗口的纯函数状态机与映射工具（无 React、无 DOM，便于单测）。
  */
-import { PIANO_ROLL_WINDOW_ID, type CurvePreset, type CurveValuePoint, type CurveVisibilityPolicy, type CurveWindowSpec, type TickInterval, type WindowGroup } from './types';
-import type { Studio } from './use-score-editor';
+import { PIANO_ROLL_WINDOW_ID, type CurveGroupScope, type CurvePreset, type CurveValuePoint, type CurveVisibilityPolicy, type CurveWindowSpec, type TickInterval, type WindowGroup } from './types';
 
 export const FOCUS_OPACITY = 0.95;
 export const BLUR_OPACITY = 0.4;
@@ -229,13 +228,13 @@ export function normalizeTickIntervals(intervals: readonly TickInterval[]): Tick
 /** 解析子窗口时间轴显示策略为可见区间：null = 常显；数组 = 仅在这些区间显示。 */
 export function resolveCurveVisibleIntervals(
   visibility: CurveVisibilityPolicy | undefined,
-  studio: Pick<Studio, 'soundingIntervals'>,
+  scope: CurveGroupScope,
 ): readonly TickInterval[] | null {
   if (!visibility) return null;
   if (typeof visibility === 'function') {
-    return normalizeTickIntervals(visibility({ studio: studio as Studio, soundingIntervals: studio.soundingIntervals }) ?? []);
+    return normalizeTickIntervals(visibility({ scope, soundingIntervals: scope.soundingIntervals }) ?? []);
   }
-  if (visibility.type === 'sounding') return studio.soundingIntervals;
+  if (visibility.type === 'sounding') return scope.soundingIntervals;
   if (visibility.type === 'intervals') return normalizeTickIntervals(visibility.intervals ?? []);
   return null;
 }
@@ -327,30 +326,34 @@ export function valueAxisMapper(minRaw: number, maxRaw: number, top: number, hei
 
 export function readCurveWindowSamples(
   spec: Pick<CurveWindowSpec, 'id' | 'curveId' | 'readValues'>,
-  studio: Studio,
+  scope: CurveGroupScope,
 ): { stepTick: number; values: ReadonlyArray<number | null> } {
-  const grid = studio.curves;
+  const safeStep = scope.stepTick > 0 ? scope.stepTick : 30;
   if (spec.readValues) {
-    const custom = spec.readValues(studio);
-    if (custom && Number.isFinite(custom.stepTick) && custom.stepTick > 0) {
+    const custom = spec.readValues(scope);
+    if (custom && Number.isFinite(custom.stepTick) && custom.stepTick > 0 && Array.isArray(custom.values)) {
       return { stepTick: custom.stepTick, values: custom.values };
     }
-    return { stepTick: grid.stepTick > 0 ? grid.stepTick : 30, values: [] };
+    return { stepTick: safeStep, values: [] };
   }
   const curveId = spec.curveId ?? spec.id;
-  const found = grid.curves.find((c) => c.id === curveId);
-  return { stepTick: grid.stepTick > 0 ? grid.stepTick : 30, values: found ? found.values : [] };
+  const found = scope.curves.find((c) => c.id === curveId);
+  return { stepTick: safeStep, values: found ? found.values : [] };
 }
 
-export function commitCurveWindowStroke(spec: ResolvedCurveWindow, points: readonly CurveValuePoint[], studio: Studio): void {
+export function commitCurveWindowStroke(
+  spec: ResolvedCurveWindow,
+  points: readonly CurveValuePoint[],
+  scope: CurveGroupScope,
+): void {
   if (spec.readonly || points.length === 0) return;
   if (spec.onPaintLine) {
-    spec.onPaintLine(points, studio);
+    spec.onPaintLine(points, scope);
     return;
   }
   if (points.length === 1) {
-    studio.setCurveValueAtTick(spec.curveId, points[0]!.tick, points[0]!.value);
+    scope.setCurveValue(spec.curveId, points[0]!.tick, points[0]!.value);
   } else {
-    studio.paintCurveLine(spec.curveId, points);
+    scope.paintCurve(spec.curveId, points);
   }
 }

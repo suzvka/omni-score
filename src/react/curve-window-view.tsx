@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { Circle, Group, Line } from 'react-konva';
 import type { CurveValuePoint, CurveWindowContext } from './types';
 import type { ResolvedCurveWindow } from './window-layers';
-import { clipPointsToTickIntervals, isTickInIntervals, readCurveWindowSamples } from './window-layers';
+import { clipPointsToTickIntervals, isTickInIntervals } from './window-layers';
 import { useEditorTheme } from './theme';
 
 const MAX_LINE_POINTS = 1600;
@@ -13,9 +13,8 @@ const MAX_LINE_POINTS = 1600;
 export function CurveWindowContent({ spec, ctx }: { spec: ResolvedCurveWindow; ctx: CurveWindowContext }): ReactNode {
   const { tokens } = useEditorTheme();
   if (spec.render) return <Group listening={false}>{spec.render(ctx)}</Group>;
-  const samples = readCurveWindowSamples(spec, ctx.studio);
-  const values = samples.values;
-  const step = samples.stepTick > 0 ? samples.stepTick : 1;
+  const values = ctx.samples.values;
+  const step = ctx.samples.stepTick > 0 ? ctx.samples.stepTick : 1;
   if (!values.length) return null;
 
   const intervals = ctx.visibleIntervals ?? null;

@@ -218,13 +218,30 @@ export default function Page() {
 | `renderSegment?(input)` | 否 | 段渲染；缺席即纯编辑模式 |
 | `predictDurations?(input)` | 否 | 音素时长预测，返回段内逐音素秒（不含边沿 SP） |
 | `fingerprint?(input)` | 否 | 段缓存键；缺省用 `defaultFingerprint(payload, config)` |
+| `onAudioReady?(listener)` | 否 | 统一“音频就绪”事件订阅：宿主在可播放音频就绪/撤销时调用 `listener(AudioReadyEvent)`，返回可选退订函数 `() => void` |
 
 `input` 为 `{ segment, payload, config, signal, onEvent }`，`payload` 是中立段载荷。`renderSegment` 返回 `{ samples, sampleRate, log? }`。
+
+**统一“音频就绪”接口**：就绪语义是“当前活跃轨道中某段已经有可播放的音频，不在乎来源”。宿主通过 `backend.onAudioReady(listener)` 订阅并主动调用 `listener({ trackId?, segmentIndex, audio })` 下发事件：
+- `trackId` 省略时作用于当前活跃轨道；指定非活跃轨道时只写入该轨的就绪桶，切到该轨后再排进播放器，不同轨道的就绪状态互不影响。
+- `segmentIndex` 为 `Segment.index`（在目标轨道内定位段）；`audio` 为 `{ samples, sampleRate, offsetSec?, fingerprint? }` 携带真实可播放 PCM，`audio: null` 表示撤销该段就绪。条目带 `fingerprint` 时仍做内容新鲜度校验（内部 `renderSegment` 完成也汇入同一入口并自带指纹）；省略 `fingerprint` 表示宿主自行负责该段新鲜度。
+- 段状态色带（标尺下方 `SEG_H` 色带）只由状态机 `AudioReadyStatus` 驱动：`'ready'` 用 `statusSuccess`（绿）、`'notReady'` 用 `statusWarning`（橙），状态迁移纯函数 `transitionAudioReady` / `audioReadyPlayable` 从包根导出，后续可在联合类型与迁移函数中扩展更多状态。
+- 没有 `backend.renderSegment` 的宿主也可仅靠推送音频播放：只要目标段已有就绪音频即可开播；播放中撞上未就绪段会暂停等待，宿主后续推送该段 PCM 会自动续播。
 
 ### `ScoreEditor` 主要 props
 
 - `backend`：宿主适配器（必填）。
 - `initialDoc` / `doc` / `onDocChange`：非受控或受控文档。
+- `activeTrackId` / `defaultActiveTrackId` / `onActiveTrackChange`：当前活跃轨的受控/非受控选择与切换回调。
+- **ScoreEditor 不内嵌轨道栏**：内部不再渲染 `TrackBar`，也不在当前轨为音频轨时内嵌 `AudioTrackEditor` 切换页；需要轨道栏时由宿主在编辑器外部自行排版（`TrackBar` 已改为纯受控组件继续从 `@yungui/omni-score/react` 导出）：
+  ```tsx
+  <TrackBar tracks={doc.tracks} activeTrackId={activeTrackId}
+    onSelectTrack={setActiveTrackId}
+    onAddVocalTrack={...} onAddAudioTrack={...}
+    onRenameTrack={...} onRemoveTrack={...} />
+  <ScoreEditor doc={doc} onDocChange={setDoc} activeTrackId={activeTrackId} ... />
+  ```
+  `TrackBar` 的 `onSelectTrack` / `onRenameTrack` / `onRemoveTrack` / `onAddVocalTrack` / `onAddAudioTrack` 均为可选回调，不传则不显示对应操作按钮。
 - `voiceId` / `language`：变化时触发 `backend.prepareVoice`。
 - `renderConfig`：宿主自有渲染配置，原样透传给 `backend` 并参与默认指纹。
 - `renderSettingsSlot`：工具栏抽屉“渲染”分组的宿主自定义设置（声库/音色/步数等）。
@@ -237,13 +254,14 @@ export default function Page() {
   - `slot`：叠加在钢琴窗时位于音符之下（`'under-notes'`）还是之上（默认 `'over-notes'`）；
   - `defaultOverlayOn`：未传 `windowGroups` 自动派生默认分组时，默认并入哪些窗口所在的分组（填窗口 `id`）；
   - `readonly`：只读曲线，可显示但不接收画笔写入；
-  - `readValues(studio)`：自定义采样读取（返回 `{ stepTick, values }` 或 `null`，不填则读绑定的 `track.curves` 曲线）；
-  - `onPaintLine(points, studio)`：自定义画笔提交（松手一次调用，不填则写绑定的曲线并走内置撤销栈）；
-  - `render(ctx)`：自定义 Konva 绘制内容（不填则用内置折线/锚点渲染采样）；
+  - **三层从属与禁止跨层访问**：严格遵循 `轨道 → 曲线组（WindowGroup）→ 曲线`。曲线组归属当前轨道，从轨道取曲线网格与发声区间；曲线层（`CurveStage`、`CurveWindowContent`、`render(ctx)`）只接收曲线组下发的数据与回调，不接触轨道对象或完整 `Studio`（`CurveWindowContext` 不含 `studio`，`CurveStage` 也不接收 `studio` prop）。
+  - `readValues(scope)`：自定义采样读取（`scope` 为 `CurveGroupScope`，返回 `{ stepTick, values }` 或 `null`，不填则读所属轨道绑定的 `track.curves` 曲线）；
+  - `onPaintLine(points, scope)`：自定义画笔提交（松手一次调用，`scope` 为 `CurveGroupScope`，不填则写所属轨道绑定的曲线并走内置撤销栈）；
+  - `render(ctx)`：自定义 Konva 绘制内容（`ctx.samples` 为组层预解析的 `{ stepTick, values }`，不填则用内置折线/锚点渲染采样）；
   - `visibility`：基于时间轴的显示/隐藏策略（缺省常显，详见下文「时间轴显隐策略与发声位置」）。
 
 - **时间轴显隐策略与发声位置**：
-  - `CurveWindowSpec.visibility` 类型为 `CurveVisibilityPolicy`：`{ type: 'sounding' }`（仅在发声区间显示）、`{ type: 'intervals'; intervals }`（仅在给定 tick 区间显示）或函数 `(ctx: { studio, soundingIntervals }) => TickInterval[]`（自定义返回可见区间集合）。策略挂在子窗口定义上，无论作为叠加层画在钢琴窗（`PianoRoll` 路径）还是作为成员显示在纯曲线组（`CurveStage` 路径）都一致生效；同一策略只控制显示，不修改曲线数据、不拦截画笔写入或手笔预览。
+  - `CurveWindowSpec.visibility` 类型为 `CurveVisibilityPolicy`：`{ type: 'sounding' }`（仅在发声区间显示）、`{ type: 'intervals'; intervals }`（仅在给定 tick 区间显示）或函数 `(ctx: { scope, soundingIntervals }) => TickInterval[]`（自定义返回可见区间集合）。策略挂在子窗口定义上，无论作为叠加层画在钢琴窗（`PianoRoll` 路径）还是作为成员显示在纯曲线组（`CurveStage` 路径）都一致生效；同一策略只控制显示，不修改曲线数据、不拦截画笔写入或手笔预览。
   - **发声位置（不落盘，实时派生）**：`studio.soundingIntervals` 返回当前人声轨升序互不相交的 `{ from, to }[]`（tick 区间），由当前 `views[].blocks` 中 `!block.rest` 且 `!isPhrasePauseToken(block.token)`（裸 `SP`/`AP` 及 `lang/SP`、`lang/AP` 等前缀形式均排除）的音素块换算合并而成；换算基准与画布音素块一致（`segment.startTick + secToTick(block.startSec, tempo, ppq)`），拖动音素边界/外缘、改音素 token 后即时重算。纯函数 `soundingTickIntervalsFromSegments(segments, tempo, ticksPerBeat)` 与 `TickInterval` 类型从核心包根导出。
   - 内置默认折线与锚点（`CurveWindowContent`）在可见区间之外完全断开留空，并在区间起止边缘按相邻采样值线性插值收口（不跨静音空隙连线，断点不偏移一个 `stepTick`）。自定义 `render(ctx)` 可通过 `ctx.visibleIntervals`（`null` = 常显，数组 = 可见区间）自行消费；配套纯工具 `resolveCurveVisibleIntervals`、`clipPointsToTickIntervals`、`isTickInIntervals` 已从 `@yungui/omni-score/react` 导出。
   - 示例：让旋律组里的 `pitch` 子窗口只在发声部分显示音高曲线——在 `curveWindows` 给该曲线窗口加 `visibility: { type: 'sounding' }`（playground 的 `pitch` 即按此配置）。
@@ -256,7 +274,7 @@ export default function Page() {
 
 - 人声轨主画布以**窗口分组（`WindowGroup`）**为单位在前台展示；`mainWindowId` 只在分组被展示时决定默认提供信息（默认焦点）的窗口，不赋予持久的层级特权。
 - 分组已经在前台时，组内 `windowIds` 的全部窗口同时展示在同一画布上，**不区分主窗口和子窗口，只有焦点和非焦点**：没有单独的窗口级开关，也不改变组成员（子窗口自身若配置了 `CurveWindowSpec.visibility` 时间轴策略，则在策略允许的时间段内显示内容）。
-- `TrackBar` 与 `PianoOverview` 之间在人声轨下常驻 32px 高的窗口工具栏：最左边是分组菜单按钮（显示当前分组名），点击展开下拉列表切换前台分组（点击外部或 Esc 收起）。紧邻菜单按钮右侧平铺当前分组的全部窗口 chip（如旋律组为 `音符` `音高`，唱法组为 `能量` `气声`），点击 chip 将焦点切到对应窗口。主画布下方不再挂载底部参数 CurveLane。
+- `WindowBar`（窗口工具栏）在 `PianoOverview` 正上方常驻（32px 高；`ScoreEditor` 上方不再内嵌 `TrackBar`）：最左边是分组菜单按钮（显示当前分组名），点击展开下拉列表切换前台分组（点击外部或 Esc 收起）。紧邻菜单按钮右侧平铺当前分组的全部窗口 chip（如旋律组为 `音符` `音高`，唱法组为 `能量` `气声`），点击 chip 将焦点切到对应窗口。主画布下方不再挂载底部参数 CurveLane。
 - 不透明度统一为：**焦点窗口内容层 0.95（95%），所有非焦点窗口内容层 0.4（40%）**（常量 `FOCUS_OPACITY` / `BLUR_OPACITY`，见 `src/react/window-layers.ts`）；背景网格、琴键、标尺、左侧值轴与播放头不参与淡化。
 - 画布左键画笔/编辑手势只作用于当前焦点窗口（焦点在曲线成员时通过手势接管避免误改音符；`readonly: true` 的曲线聚焦时不写入数据也不改音符）。
 - 画布宿主按分组构成选择：分组含音符窗口（`PIANO_ROLL_WINDOW_ID`）时由 `PianoRoll` 承载音符并将组内曲线成员叠加其上；纯曲线分组由 `CurveStage` 平级绘制组内全部曲线，左侧值轴范围与水平参考线跟随当前焦点曲线的 `min`/`max`。

@@ -3,28 +3,27 @@
 /**
  * 中立乐谱编辑器组件（`@yungui/omni-score/react`）。
  *
- * 紧凑 DAW 外壳：常驻 transport / 编辑工具条、超薄轨道栏、全高画布，
+ * 紧凑 DAW 外壳：常驻 transport / 编辑工具条、窗口栏与全局预览、全高画布（轨道栏由宿主在外部排版），
  * 设置与状态收纳进浮层。宿主能力通过 `backend` / `renderSettingsSlot` 注入。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ChangeEvent as ReactChangeEvent, MouseEvent as ReactMouseEvent } from 'react';
 import { useFormatForDisplay } from '@tanstack/react-hotkeys';
 import { readMidi, type MidiImport } from '../core/midi';
-import AudioTrackEditor from './AudioTrackEditor';
-import CurveStage from './CurveStage';
+import CurveStage, { type CurveStageItem } from './CurveStage';
 import PianoOverview from './PianoOverview';
 import PianoRoll from './PianoRoll';
-import TrackBar from './TrackBar';
 import WindowBar from './WindowBar';
 import { CurveStrokePreview, CurveWindowContent } from './curve-window-view';
 import { useScoreEditor } from './use-score-editor';
 import { SHORTCUT_GROUPS, SHORTCUT_NOTE_GROUPS } from './shortcuts';
-import { PIANO_ROLL_WINDOW_ID, type CanvasGestureHandler, type CurveValuePoint, type CurveWindowContext, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec, type ScoreEditorProps } from './types';
+import { PIANO_ROLL_WINDOW_ID, type CanvasGestureHandler, type CurveGroupScope, type CurveValuePoint, type CurveWindowContext, type GesturePoint, type PianoOverlayContext, type PianoOverlaySpec, type ScoreEditorProps } from './types';
 import {
   commitCurveWindowStroke,
   createWindowGroupState,
   effectiveFocusWindowId,
   focusWindow,
+  readCurveWindowSamples,
   resolveCurveVisibleIntervals,
   resolveCurveWindows,
   resolveWindowGroups,
@@ -72,7 +71,7 @@ function overlayYMapper(spec: ResolvedCurveWindow, gridTop: number, gridHeight: 
   return valueAxisMapper(spec.min, spec.max, gridTop, gridHeight);
 }
 
-function makeOverlayCurveContext(spec: ResolvedCurveWindow, pctx: PianoOverlayContext, focused: boolean): CurveWindowContext {
+function makeOverlayCurveContext(spec: ResolvedCurveWindow, scope: CurveGroupScope, pctx: PianoOverlayContext, focused: boolean): CurveWindowContext {
   const mapper = overlayYMapper(spec, pctx.grid.top, pctx.grid.height, pctx.rowHeight, pctx.studio.view.scrollY);
   const originX = pctx.xOf(0);
   const px = pctx.xOf(1) - originX;
@@ -84,8 +83,8 @@ function makeOverlayCurveContext(spec: ResolvedCurveWindow, pctx: PianoOverlayCo
     grid: pctx.grid,
     viewportTicks: pctx.viewportTicks,
     focused,
-    studio: pctx.studio,
-    visibleIntervals: resolveCurveVisibleIntervals(spec.visibility, pctx.studio),
+    samples: readCurveWindowSamples(spec, scope),
+    visibleIntervals: resolveCurveVisibleIntervals(spec.visibility, scope),
   };
 }
 
@@ -116,6 +115,9 @@ function ScoreEditorView(props: ScoreEditorProps) {
     hostError,
     restSplitSeconds,
     storagePrefix,
+    activeTrackId: activeTrackIdProp,
+    defaultActiveTrackId,
+    onActiveTrackChange,
     className,
     style,
   } = props;
@@ -131,8 +133,11 @@ function ScoreEditorView(props: ScoreEditorProps) {
     renderConfig,
     restSplitSeconds,
     storagePrefix,
+    activeTrackId: activeTrackIdProp,
+    defaultActiveTrackId,
+    onActiveTrackChange,
     transformCommit: props.transformCommit,
-    suspendAutoPrewarm: canvasGesture?.active === true,
+    suspendAutoPrewarm: Boolean(props.suspendAutoPrewarm) || canvasGesture?.active === true,
   });
   const availableCurveWindows = useMemo(
     () =>
@@ -221,6 +226,26 @@ function ScoreEditorView(props: ScoreEditorProps) {
     .filter((id) => id !== PIANO_ROLL_WINDOW_ID)
     .map((id) => availableCurveWindows.find((w) => w.id === id))
     .filter((w): w is ResolvedCurveWindow => Boolean(w));
+  const curveGroupScope: CurveGroupScope = {
+    stepTick: studio.curves.stepTick,
+    curves: studio.curves.curves,
+    soundingIntervals: studio.soundingIntervals,
+    paintCurve: (curveId, points) => {
+      studio.paintCurveLine(curveId, points);
+    },
+    setCurveValue: (curveId, tick, value) => {
+      studio.setCurveValueAtTick(curveId, tick, value);
+    },
+  };
+  const curveStageItems: CurveStageItem[] = curveSpecs.map((spec) => ({
+    spec,
+    samples: readCurveWindowSamples(spec, curveGroupScope),
+    visibleIntervals: resolveCurveVisibleIntervals(spec.visibility, curveGroupScope),
+    onPaint: (points) => commitCurveWindowStroke(spec, points, curveGroupScope),
+  }));
+  const handleCurveGridViewport = useCallback((grid: { gridW: number; gridH: number }) => {
+    studio.setRollViewport(grid);
+  }, [studio]);
   const barItems = currentGroup.windowIds.map((id) => {
     if (id === PIANO_ROLL_WINDOW_ID) return { id, label: '音符', color: t.accent };
     const spec = curveSpecs.find((s) => s.id === id);
@@ -290,14 +315,14 @@ function ScoreEditorView(props: ScoreEditorProps) {
         const points = pianoStrokeRef.current;
         pianoStrokeRef.current = null;
         setPianoDraft(null);
-        if (points && points.length) commitCurveWindowStroke(spec, points, studio);
+        if (points && points.length) commitCurveWindowStroke(spec, points, curveGroupScope);
       },
       onCancel: () => {
         pianoStrokeRef.current = null;
         setPianoDraft(null);
       },
     };
-  }, [focusedCurveSpec, studio, studio.rollViewport.gridH, studio.view.rowHeight, studio.view.scrollY]);
+  }, [focusedCurveSpec, curveGroupScope, studio, studio.rollViewport.gridH, studio.view.rowHeight, studio.view.scrollY]);
 
   const pianoOverlaysMerged = useMemo<PianoOverlaySpec[]>(() => {
     const list: PianoOverlaySpec[] = [...(pianoOverlays ?? [])];
@@ -307,7 +332,7 @@ function ScoreEditorView(props: ScoreEditorProps) {
         id: `curve-window:${spec.id}`,
         slot: spec.slot,
         opacity: windowOpacity(spec.id, focusedWindowId),
-        render: (pctx) => <CurveWindowContent spec={spec} ctx={makeOverlayCurveContext(spec, pctx, isFocused)} />,
+        render: (pctx) => <CurveWindowContent spec={spec} ctx={makeOverlayCurveContext(spec, curveGroupScope, pctx, isFocused)} />,
       });
     }
     if (pianoDraft && focusedCurveSpec) {
@@ -320,13 +345,13 @@ function ScoreEditorView(props: ScoreEditorProps) {
           <CurveStrokePreview
             points={pianoDraft.points}
             color={pianoDraft.color}
-            ctx={makeOverlayCurveContext(draftSpec, pctx, true)}
+            ctx={makeOverlayCurveContext(draftSpec, curveGroupScope, pctx, true)}
           />
         ),
       });
     }
     return list;
-  }, [pianoOverlays, curveSpecs, focusedWindowId, pianoDraft, focusedCurveSpec]);
+  }, [pianoOverlays, curveGroupScope, curveSpecs, focusedWindowId, pianoDraft, focusedCurveSpec]);
 
   const iconBtnStyle: CSSProperties = {
     width: 26,
@@ -616,9 +641,6 @@ function ScoreEditorView(props: ScoreEditorProps) {
         </div>
       </div>
 
-      {/* 轨道栏：多轨切换 / 新增 / 重命名 / 删除 */}
-      <TrackBar studio={studio} />
-
       {/* 窗口工具栏：位于全局预览上方，左侧窗口分组菜单，右侧紧邻组内对等窗口 chip */}
       {studio.activeVocal && (
         <div data-keep-selection style={{ flexShrink: 0, display: 'flex', flexDirection: 'column' }}>
@@ -660,14 +682,27 @@ function ScoreEditorView(props: ScoreEditorProps) {
             />
           ) : (
             <CurveStage
-              studio={studio}
-              specs={curveSpecs}
+              items={curveStageItems}
               focusedWindowId={focusedWindowId}
+              tempo={studio.doc.tempo}
+              ticksPerBeat={studio.doc.ticksPerBeat}
+              scrollX={view.scrollX}
+              pxPerTick={view.pxPerTick}
+              playheadSec={studio.playhead}
+              onScrollX={(scrollX) => studio.setView((prev) => ({ ...prev, scrollX: Math.max(0, scrollX) }))}
+              onZoomTime={(factor, anchorTick, offsetLeft) => studio.zoomTime(factor, anchorTick, offsetLeft)}
+              onSeekSec={(sec) => studio.seek(sec)}
+              onPlayToggle={() => { void studio.play(); }}
+              onUndo={studio.undo}
+              onRedo={studio.redo}
+              onGridViewportChange={handleCurveGridViewport}
               rollRef={rollRef}
             />
           )
         ) : (
-          <AudioTrackEditor studio={studio} />
+          <div style={{ flex: 1, display: 'grid', placeItems: 'center', color: t.textSecondary, fontSize: 12 }}>
+            当前为音频轨：音频编辑区与轨道栏由宿主轨道模块统一排版
+          </div>
         )}
 
         {/* 设置浮层：右上角干净卡片，无毛玻璃与侧边抽屉 */}
@@ -746,8 +781,8 @@ function ScoreEditorView(props: ScoreEditorProps) {
                     <span>
                       段{item.segment.index + 1} {item.segment.startSec.toFixed(2)}–{item.segment.endSec.toFixed(2)}s
                     </span>
-                    <span style={{ color: item.status === 'ready' ? t.statusSuccess : item.status === 'failed' ? t.statusError : item.status === 'rendering' ? t.statusWarning : t.textSecondary }}>
-                      {item.status === 'ready' ? '有声' : item.status === 'failed' ? '失败' : item.status === 'rendering' ? '渲染中' : item.status === 'queued' ? '待渲' : '未选'}
+                    <span style={{ color: item.audioReady === 'ready' ? t.statusSuccess : t.statusWarning }}>
+                      {item.audioReady === 'ready' ? '有声' : '未就绪'}
                     </span>
                   </div>
                 ))}

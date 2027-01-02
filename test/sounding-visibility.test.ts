@@ -12,8 +12,7 @@ import {
   normalizeTickIntervals,
   resolveCurveVisibleIntervals,
 } from '../src/react/window-layers';
-import type { CurveValuePoint } from '../src/react/types';
-import type { Studio } from '../src/react/use-score-editor';
+import type { CurveGroupScope, CurveValuePoint } from '../src/react/types';
 
 const TEMPO = 120;
 const PPQ = 480;
@@ -70,18 +69,24 @@ describe('发声位置区间派生', () => {
 });
 
 describe('子窗口时间轴显隐策略解析与折线裁剪', () => {
-  const stubStudio = (sounding: TickInterval[]): Pick<Studio, 'soundingIntervals'> => ({ soundingIntervals: sounding });
+  const makeScope = (sounding: TickInterval[]): CurveGroupScope => ({
+    stepTick: 30,
+    curves: [{ id: 'energy', values: [0.2, 0.4, 0.6] }],
+    soundingIntervals: sounding,
+    paintCurve: () => undefined,
+    setCurveValue: () => undefined,
+  });
 
   it('resolveCurveVisibleIntervals：缺省常显返回 null；sounding/固定区间/自定义函数各自解析正确', () => {
     const sounding = [{ from: 10, to: 50 }, { from: 100, to: 150 }];
-    const st = stubStudio(sounding);
-    expect(resolveCurveVisibleIntervals(undefined, st)).toBeNull();
+    const scope = makeScope(sounding);
+    expect(resolveCurveVisibleIntervals(undefined, scope)).toBeNull();
 
-    expect(resolveCurveVisibleIntervals({ type: 'sounding' }, st)).toEqual(sounding);
+    expect(resolveCurveVisibleIntervals({ type: 'sounding' }, scope)).toEqual(sounding);
 
     const fixed = resolveCurveVisibleIntervals(
       { type: 'intervals', intervals: [{ from: 200, to: 300 }, { from: 120, to: 210 }, { from: -20, to: -10 }] },
-      st,
+      scope,
     );
     expect(fixed).toEqual([{ from: -20, to: -10 }, { from: 120, to: 300 }]); // 重叠合并，负坐标正长度区间保留
     expect(isTickInIntervals(fixed, -15)).toBe(true);
@@ -92,9 +97,31 @@ describe('子窗口时间轴显隐策略解析与折线裁剪', () => {
 
     const custom = resolveCurveVisibleIntervals(
       (ctx) => ctx.soundingIntervals.map((it) => ({ from: it.from - 5, to: it.to })),
-      st,
+      scope,
     );
     expect(custom).toEqual([{ from: 5, to: 50 }, { from: 95, to: 150 }]);
+  });
+
+  it('函数型 visibility 收到 { scope, soundingIntervals }，scope 数据流入策略且返回值被规范化', () => {
+    const sounding: TickInterval[] = [{ from: 10, to: 50 }, { from: 100, to: 150 }];
+    const scope = makeScope(sounding);
+    const received: Array<{ scope: CurveGroupScope; soundingIntervals: readonly TickInterval[] }> = [];
+
+    const visible = resolveCurveVisibleIntervals((ctx) => {
+      received.push(ctx);
+      // 消费 scope 的曲线值与 soundingIntervals，产出乱序且重叠的区间
+      const shift = scope.curves[0]!.values[0]! * 10;
+      return [
+        { from: 20 + shift, to: 45 },
+        { from: ctx.soundingIntervals[0]!.from, to: 30 + shift },
+        { from: 5, to: 5 }, // 零长度应被规范化剔除
+      ];
+    }, scope);
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.scope).toBe(scope);
+    expect(received[0]!.soundingIntervals).toEqual(sounding);
+    expect(visible).toEqual([{ from: 10, to: 45 }]);
   });
 
   it('normalizeTickIntervals 去除零/负长度与非法项并合并相切区间', () => {

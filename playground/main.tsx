@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ScoreEditor, createAudioAsset, registerAudioAsset, PIANO_ROLL_WINDOW_ID } from '../src/react/index';
-import type { EditorBackend, CurvePreset, CurveWindowSpec, WindowGroup } from '../src/react/index';
-import type { StudioDoc, StudioNote } from '../src/core/types';
+import { ScoreEditor, TrackBar, EditorThemeProvider, createAudioAsset, registerAudioAsset, PIANO_ROLL_WINDOW_ID } from '../src/react/index';
+import type { EditorBackend, CurvePreset, CurveWindowSpec, WindowGroup, AudioReadyEvent } from '../src/react/index';
+import { DEFAULT_REST_SPLIT, emptyAudioTrack, emptyVocalTrack } from '../src/core/types';
+import type { Segment, StudioNote, StudioDoc } from '../src/core/types';
+import { addTrack, removeTrack, renameTrack, suggestTrackName } from '../src/core/tracks';
+import { resolveTimeline, splitSegments } from '../src/core/timeline';
 
 const DICT: Record<string, string[]> = {
   春: ['ch', 'un'], 眠: ['m', 'ian'], 不: ['b', 'u'], 觉: ['j', 've'], 晓: ['x', 'iao'],
@@ -14,7 +17,44 @@ const DICT: Record<string, string[]> = {
   何: ['h', 'e'], 日: ['r', 'i'], 是: ['sh', 'i'], 归: ['g', 'ui'], 年: ['n', 'ian'],
 };
 
+const audioReadyListeners = new Set<(event: AudioReadyEvent) => void>();
+
+function synthSegmentSamples(segment: Segment): { samples: Float32Array; sampleRate: number } {
+  const sr = 24000;
+  const durSec = Math.max(0.1, segment.endSec - segment.startSec);
+  const samples = new Float32Array(Math.round(durSec * sr));
+  for (const n of segment.notes) {
+    if (n.rest || n.midi <= 0) continue;
+    const freq = 440 * Math.pow(2, (n.midi - 69) / 12);
+    const s0 = Math.max(0, Math.round((n.startSec - segment.startSec) * sr));
+    const s1 = Math.min(samples.length, Math.round((n.startSec - segment.startSec + n.durSec) * sr));
+    for (let i = s0; i < s1; i++) {
+      const t = (i - s0) / sr;
+      const env = Math.min(1, t / 0.02) * Math.min(1, (s1 - i) / sr / 0.04);
+      samples[i] += 0.12 * env * Math.sin(2 * Math.PI * freq * t);
+    }
+  }
+  return { samples, sampleRate: sr };
+}
+
+function emitExternalAudioReady(doc: StudioDoc, trackId: string, clearSegmentIndex?: number): void {
+  const track = doc.tracks.find((t) => t.id === trackId && t.kind === 'vocal');
+  const timeline = resolveTimeline(doc, 0, 1 << 26, track?.id);
+  const segments = splitSegments(timeline, DEFAULT_REST_SPLIT);
+  for (const segment of segments) {
+    if (clearSegmentIndex !== undefined && segment.index !== clearSegmentIndex) continue;
+    const pcm = clearSegmentIndex === undefined ? synthSegmentSamples(segment) : null;
+    for (const listener of audioReadyListeners) {
+      listener({ trackId, segmentIndex: segment.index, audio: pcm });
+    }
+  }
+}
+
 const backend: EditorBackend = {
+  onAudioReady(listener) {
+    audioReadyListeners.add(listener);
+    return () => audioReadyListeners.delete(listener);
+  },
   resolveSyllable(lyric, pinyin) {
     const key = lyric.trim();
     if (!key || key === '?' || key === '？') {
@@ -39,22 +79,9 @@ const backend: EditorBackend = {
     onEvent({ stage: 'preprocess', percent: 30 });
     await new Promise((r) => setTimeout(r, 80));
     onEvent({ stage: 'synth', percent: 70 });
-    const sr = 24000;
-    const durSec = Math.max(0.1, segment.endSec - segment.startSec);
-    const samples = new Float32Array(Math.round(durSec * sr));
-    for (const n of segment.notes) {
-      if (n.rest || n.midi <= 0) continue;
-      const freq = 440 * Math.pow(2, (n.midi - 69) / 12);
-      const s0 = Math.max(0, Math.round((n.startSec - segment.startSec) * sr));
-      const s1 = Math.min(samples.length, Math.round((n.startSec - segment.startSec + n.durSec) * sr));
-      for (let i = s0; i < s1; i++) {
-        const t = (i - s0) / sr;
-        const env = Math.min(1, t / 0.02) * Math.min(1, (s1 - i) / sr / 0.04);
-        samples[i] += 0.12 * env * Math.sin(2 * Math.PI * freq * t);
-      }
-    }
+    const { samples, sampleRate } = synthSegmentSamples(segment);
     onEvent({ stage: 'done', percent: 100 });
-    return { samples, sampleRate: sr, log: `mock 渲染完成（${segment.notes.length} 音符）` };
+    return { samples, sampleRate, log: `mock 渲染完成（${segment.notes.length} 音符）` };
   },
   async predictDurations({ segment }) {
     const total = segment.notes.reduce((acc, n) => acc + (n.syllable?.phonemes.length ?? (n.rest ? 1 : 2)), 0);
@@ -263,7 +290,8 @@ function App() {
   const params = new URLSearchParams(window.location.search);
   const [theme, setTheme] = useState<'dark' | 'light'>(params.get('theme') === 'light' ? 'light' : 'dark');
   const [clean, setClean] = useState(params.get('clean') === '1');
-  const doc = useMemo(() => buildDoc(), []);
+  const [doc, setDoc] = useState<StudioDoc>(() => buildDoc());
+  const [activeTrackId, setActiveTrackId] = useState<string>('vt_main');
   const curveWindows = useMemo<CurveWindowSpec[]>(() => [{ id: 'pitch', label: '音高', color: '#e3b96b', min: 48, max: 84, yAxis: 'midi', slot: 'under-notes', visibility: { type: 'sounding' } }], []);
   const windowGroups = useMemo<WindowGroup[]>(() => [
     { id: 'melody', label: '旋律', windowIds: [PIANO_ROLL_WINDOW_ID, 'pitch'], mainWindowId: PIANO_ROLL_WINDOW_ID },
@@ -273,6 +301,10 @@ function App() {
   if (clean) document.body.classList.add('pg-clean');
   else document.body.classList.remove('pg-clean');
 
+  const activeVocalTrackId = doc.tracks.find((t) => t.id === activeTrackId && t.kind === 'vocal')?.id
+    ?? doc.tracks.find((t) => t.kind === 'vocal')?.id
+    ?? 'vt_main';
+
   return (
     <>
       <div className="pg-bar">
@@ -280,22 +312,55 @@ function App() {
         <button data-active={theme === 'dark'} onClick={() => setTheme('dark')}>深色主题</button>
         <button data-active={theme === 'light'} onClick={() => setTheme('light')}>浅色主题</button>
         <button onClick={() => setClean((c) => !c)}>隐藏顶栏(纯净截图)</button>
+        <button data-host-audio-ready="1" onClick={() => emitExternalAudioReady(doc, activeVocalTrackId)}>宿主下发音轨音频就绪</button>
+        <button data-host-audio-revoke="0" onClick={() => emitExternalAudioReady(doc, activeVocalTrackId, 0)}>撤销段0就绪</button>
       </div>
-      <div className="pg-host">
-        <ScoreEditor
-          backend={backend}
-          initialDoc={doc}
-          voiceId="yungui_lite"
-          language="zh"
-          renderConfig={{ voice: 'demo' }}
-          theme={theme}
-          curvePresets={CURVE_PRESETS}
-          curveWindows={curveWindows}
-          windowGroups={windowGroups}
-          renderSettingsSlot={<HostSettings />}
-          style={{ flex: 1, height: '100%' }}
-        />
-      </div>
+      <EditorThemeProvider mode={theme}>
+        <div className="pg-host" style={{ flexDirection: 'column' }}>
+          <div data-host-trackbar-region="1" style={{ flexShrink: 0 }}>
+            <TrackBar
+              tracks={doc.tracks}
+              activeTrackId={activeTrackId}
+              onSelectTrack={setActiveTrackId}
+              onAddVocalTrack={() => {
+                const track = emptyVocalTrack(suggestTrackName(doc, 'vocal'));
+                setDoc(addTrack(doc, track));
+                setActiveTrackId(track.id);
+              }}
+              onAddAudioTrack={() => {
+                const track = emptyAudioTrack(suggestTrackName(doc, 'audio'));
+                setDoc(addTrack(doc, track));
+                setActiveTrackId(track.id);
+              }}
+              onRenameTrack={(id, name) => setDoc((prev) => renameTrack(prev, id, name))}
+              onRemoveTrack={(id) => {
+                const next = removeTrack(doc, id);
+                setDoc(next);
+                if (activeTrackId === id) setActiveTrackId(next.tracks[0]?.id ?? '');
+              }}
+            />
+          </div>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+            <ScoreEditor
+              backend={backend}
+              doc={doc}
+              onDocChange={setDoc}
+              activeTrackId={activeTrackId}
+              onActiveTrackChange={setActiveTrackId}
+              suspendAutoPrewarm
+              voiceId="yungui_lite"
+              language="zh"
+              renderConfig={{ voice: 'demo' }}
+              theme={theme}
+              curvePresets={CURVE_PRESETS}
+              curveWindows={curveWindows}
+              windowGroups={windowGroups}
+              renderSettingsSlot={<HostSettings />}
+              style={{ flex: 1, height: '100%' }}
+            />
+          </div>
+        </div>
+      </EditorThemeProvider>
     </>
   );
 }

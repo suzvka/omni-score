@@ -77,6 +77,17 @@ import { rewriteGroupPhonemeToken, splitPhonemeTokenPrefix } from '../core/phone
 import { resolveLyricInput } from './lyric-input';
 import type { SegmentPhonemePlanResult } from '../core/phonemes';
 import { defaultFingerprint } from '../core/fingerprint';
+import {
+  applyAudioReadyToStore,
+  createReadyAudioStore,
+  hasReadyFingerprint,
+  readTrackReadyAudio,
+  retainTrackReadyAudio,
+  transitionAudioReady,
+  type AudioReadyStatus,
+  type ReadyAudioStore,
+  type TrackAudioReadyEvent,
+} from '../core/audio-ready';
 import { RenderQueue, type QueueItem } from './render-queue';
 import { downloadBlob, encodeWav, getStudioPlayer, stamp, type PlayableClip } from './audio-engine';
 import {
@@ -135,6 +146,8 @@ export interface SegmentView {
   payload: SegmentPayload;
   fingerprint: string;
   status: SegmentStatus;
+  /** 音频就绪状态机当前状态（绿/橙段状态带数据源）：就绪 = 当前活跃轨道该段已有可播放音频。 */
+  audioReady: AudioReadyStatus;
   audio: SegmentResult | null;
   /** UI 派生视图：组时轴表现（groupViews 从 segment + payload 推导）。 */
   groups: GroupView[];
@@ -158,6 +171,7 @@ export function segmentAudioAtSec(segment: Pick<Segment, 'startSec'>, offsetSec?
 /** 队列任务：键 = 段指纹，排序依据 = 段起点；view 快照随任务走（执行时不再回头查表）。 */
 interface RenderTask extends QueueItem {
   index: number;
+  trackId: string;
   view: SegmentView;
 }
 
@@ -253,6 +267,9 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     storagePrefix = 'omni-score',
     transformCommit,
     suspendAutoPrewarm = false,
+    activeTrackId: controlledActiveTrackId,
+    defaultActiveTrackId,
+    onActiveTrackChange,
   } = options;
   const restSplitSeconds = restSplitOption ?? DEFAULT_REST_SPLIT;
   const prewarmStorageKey = `${storagePrefix}-prewarm`;
@@ -260,8 +277,11 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   // ── 工程 / 历史 / 选区 / 视图 ──
   const [docState, setDocState] = useState<StudioDoc>(() => initialDoc ?? emptyDoc());
   const doc = controlledDoc ?? docState;
-  // 活动轨：当前编辑/播放的人声轨或音频轨（找不到时退回第一条轨）。
-  const [activeTrackId, setActiveTrackId] = useState<string>(() => doc.tracks[0]?.id ?? '');
+  // 活动轨：当前编辑/播放的人声轨或音频轨（找不到时退回第一条轨）；受控 activeTrackId 优先。
+  const [activeTrackIdState, setActiveTrackIdState] = useState<string>(
+    () => defaultActiveTrackId ?? doc.tracks[0]?.id ?? '',
+  );
+  const activeTrackId = controlledActiveTrackId ?? activeTrackIdState;
   const activeTrack: StudioTrack = doc.tracks.find((track) => track.id === activeTrackId) ?? doc.tracks[0];
   const activeVocal: VocalTrack | undefined = activeTrack?.kind === 'vocal' ? activeTrack : undefined;
   const activeAudio: AudioTrack | undefined = activeTrack?.kind === 'audio' ? activeTrack : undefined;
@@ -269,6 +289,19 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   const activeCurves: VocalCurves = activeVocal?.curves ?? emptyCurves(defaultCurveStep(doc.ticksPerBeat));
   const activeTrackIdRef = useRef(activeTrack?.id ?? '');
   activeTrackIdRef.current = activeTrack?.id ?? '';
+  const switchActiveTrackId = useCallback((nextId: string): void => {
+    activeTrackIdRef.current = nextId;
+    setActiveTrackIdState(nextId);
+    onActiveTrackChangeRef.current?.(nextId);
+  }, []);
+  const prevActiveTrackRef = useRef(activeTrack?.id);
+  useEffect(() => {
+    if (prevActiveTrackRef.current === activeTrack?.id) return undefined;
+    prevActiveTrackRef.current = activeTrack?.id;
+    setSelection(new Set<string>());
+    setEditing(null);
+    return undefined;
+  }, [activeTrack?.id]);
   const activeVocalIdRef = useRef<string | undefined>(activeVocal?.id);
   activeVocalIdRef.current = activeVocal?.id;
   const docRef = useRef(doc);
@@ -456,7 +489,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   }, [prewarmStorageKey]);
 
   // ── 渲染与播放 ──
-  const [results, setResults] = useState<Map<string, SegmentResult>>(new Map());
+  const [readyStore, setReadyStore] = useState<ReadyAudioStore>(() => createReadyAudioStore());
   /** 在飞任务的指纹集（队列快照）：段状态带据此标「渲染中」。 */
   const [activeKeys, setActiveKeys] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set<string>());
@@ -471,8 +504,11 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   /** 编辑后自动预渲染（默认开）；关掉后只在按下播放时补渲染。 */
   const [autoPrewarm, setAutoPrewarmState] = useState(true);
   const playheadRef = useRef(0);
-  /** 结果 / 失败 / 段视图的同步镜像：队列与调度回调读最新值，不等 React flush。 */
-  const resultsRef = useRef(results);
+  /** 就绪表 / 失败 / 段视图的同步镜像：队列与调度回调读最新值，不等 React flush。 */
+  const readyStoreRef = useRef<ReadyAudioStore>(readyStore);
+  readyStoreRef.current = readyStore;
+  const onActiveTrackChangeRef = useRef(onActiveTrackChange);
+  onActiveTrackChangeRef.current = onActiveTrackChange;
   const failedRef = useRef(failed);
   const viewsRef = useRef<SegmentView[]>([]);
   /** 上一次交给播放器的段索引集：轨道切换后用于停掉/清掉已不存在的段声源。 */
@@ -484,6 +520,55 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   const note = useCallback((message: string): void => {
     setLog((lines) => [`${new Date().toLocaleTimeString()} ${message}`, ...lines].slice(0, 80));
   }, []);
+
+  /** 统一“音频就绪”写入口：内部渲染结果与宿主 onAudioReady 事件共用同一状态源与播放器同步。 */
+  const applyAudioReady = useCallback((event: TrackAudioReadyEvent): void => {
+    const next = applyAudioReadyToStore(readyStoreRef.current, event);
+    readyStoreRef.current = next;
+    setReadyStore(next);
+
+    if (event.audio) {
+      if (event.audio.fingerprint) {
+        const fp = event.audio.fingerprint;
+        setFailed((prev) => {
+          if (!prev.has(fp)) return prev;
+          const n = new Set(prev);
+          n.delete(fp);
+          failedRef.current = n;
+          return n;
+        });
+      }
+      if (event.trackId === activeTrackIdRef.current) {
+        const view = viewsRef.current.find((v) => v.segment.index === event.segmentIndex);
+        const startSec = view?.segment.startSec;
+        if (startSec !== undefined) {
+          getStudioPlayer().upsertSegment({
+            index: event.segmentIndex,
+            atSec: startSec + (event.audio.offsetSec ?? 0),
+            samples: event.audio.samples,
+            sampleRate: event.audio.sampleRate,
+          });
+        }
+      }
+    } else if (event.trackId === activeTrackIdRef.current) {
+      getStudioPlayer().invalidateSegment(event.segmentIndex);
+    }
+  }, []);
+
+  useEffect(() => {
+    const subscribe = backend.onAudioReady;
+    if (!subscribe) return undefined;
+    const listener = (event: { trackId?: string; segmentIndex: number; audio: TrackAudioReadyEvent['audio'] }): void => {
+      const trackId = event.trackId ?? activeTrackIdRef.current;
+      if (!trackId || !Number.isInteger(event.segmentIndex) || event.segmentIndex < 0) return;
+      if (!docRef.current.tracks.some((t) => t.id === trackId)) return;
+      applyAudioReady({ trackId, segmentIndex: event.segmentIndex, audio: event.audio });
+    };
+    const unsubscribe = subscribe(listener);
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe();
+    };
+  }, [backend, applyAudioReady]);
 
   const apply = useCallback((next: StudioDoc): void => {
     docRef.current = next;
@@ -612,7 +697,9 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       const fingerprint = backend.fingerprint
         ? backend.fingerprint({ segment, payload, config: renderConfig })
         : defaultFingerprint(payload, renderConfig);
-      const audio = results.get(fingerprint) ?? null;
+      const trackId = activeVocal?.id ?? '';
+      const audio = readTrackReadyAudio(readyStore, trackId, segment.index, fingerprint);
+      const audioReady = transitionAudioReady('notReady', audio ? { type: 'audio-received' } : { type: 'audio-revoked' });
       const groups = groupViews(segment, payload.syllables, payload.members);
       const { blocks, boundaries, headBoundary, tailBoundary } = phrasePhonemeLane(groups, segment.notes, payload, detailed.plan, {
         language,
@@ -623,6 +710,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         payload,
         fingerprint,
         status: audio ? 'ready' : 'idle' as SegmentStatus,
+        audioReady,
         audio,
         groups,
         blocks,
@@ -655,7 +743,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         tailBoundary: { ...view.tailBoundary, maxPositionSec: tailMax },
       };
     });
-  }, [segments, resolve, backend, language, renderConfig, results, activeVocal?.language, activeVocal?.curveLayers, activeVocal?.phonemeSequences]);
+  }, [segments, resolve, backend, language, renderConfig, readyStore, activeVocal?.id, activeVocal?.language, activeVocal?.curveLayers, activeVocal?.phonemeSequences]);
 
   /** 当前人声轨发声位置（tick 区间）：由当前音素块实时派生，排除休止组与 SP/AP 音素。 */
   const soundingIntervals = useMemo(
@@ -683,7 +771,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   /** 镜像同步（渲染期直接赋值）：队列与调度回调读最新事实，不等 effect 落地——
    *  否则编辑后一帧内完成的任务会通过 stale 检查，把过期音频写进播放器。 */
   viewsRef.current = viewsWithStatus;
-  resultsRef.current = results;
+  readyStoreRef.current = readyStore;
   failedRef.current = failed;
   latestRef.current = { renderConfig, playing, paused };
   targetKeysRef.current = targetKeys;
@@ -739,8 +827,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const currentIndexes = new Set<number>();
     for (const v of viewsWithStatus) {
       currentIndexes.add(v.segment.index);
-      // 读同步镜像而非快照：刚完成的任务已写入结果，不能被误判为失效而删掉波形。
-      const audio = resultsRef.current.get(v.fingerprint) ?? null;
+      const audio = readTrackReadyAudio(readyStoreRef.current, activeVocalIdRef.current ?? '', v.segment.index, v.fingerprint);
       if (audio) {
         player.upsertSegment({
           index: v.segment.index,
@@ -761,7 +848,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     // 播放中段边界变化（编辑/重切）同步期望表，后续未排段才会按新位置调度
     player.updateExpect(viewsWithStatus.filter((v) => targetKeys.has(v.segment.index)).map((v) => ({
       index: v.segment.index,
-      atSec: segmentAudioAtSec(v.segment, resultsRef.current.get(v.fingerprint)?.offsetSec),
+      atSec: segmentAudioAtSec(v.segment, readTrackReadyAudio(readyStoreRef.current, activeVocalIdRef.current ?? '', v.segment.index, v.fingerprint)?.offsetSec),
     })));
   }, [viewsWithStatus, totalSeconds, targetKeys, audioClips]);
 
@@ -831,23 +918,19 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
           return;
         }
         const offsetSec = outcome.offsetSec !== undefined && Number.isFinite(outcome.offsetSec) ? outcome.offsetSec : 0;
-        const record: SegmentResult = {
-          samples: outcome.samples,
-          sampleRate: outcome.sampleRate,
-          ...(offsetSec !== 0 ? { offsetSec } : {}),
-        };
-        const next = new Map(resultsRef.current).set(task.key, record);
-        resultsRef.current = next;
-        setResults(next);
-        getStudioPlayer().upsertSegment({
-          index: item.segment.index,
-          atSec: segmentAudioAtSec(item.segment, offsetSec),
-          samples: outcome.samples,
-          sampleRate: outcome.sampleRate,
+        applyAudioReady({
+          trackId: task.trackId || activeTrackIdRef.current,
+          segmentIndex: item.segment.index,
+          audio: {
+            samples: outcome.samples,
+            sampleRate: outcome.sampleRate,
+            ...(offsetSec !== 0 ? { offsetSec } : {}),
+            fingerprint: task.key,
+          },
         });
         note(outcome.log ?? `段 ${item.segment.index + 1} 完成`);
       },
-      isSettled: (key) => resultsRef.current.has(key) || failedRef.current.has(key),
+      isSettled: (key) => hasReadyFingerprint(readyStoreRef.current, key) || failedRef.current.has(key),
       onSettled: (task, error) => {
         if (!error) return;
         // 渲染期间工程被改：该指纹已不属于当前任何段 → 失败结论无主，不标记也不通知播放器。
@@ -887,12 +970,13 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   const syncQueue = useCallback((scope: 'all' | 'target'): void => {
     const queue = queueRef.current;
     if (!queue) return;
+    const queueTrackId = activeVocalIdRef.current ?? '';
     const tasks: RenderTask[] = viewsRef.current
       .filter((v) => (scope === 'all' || targetKeysRef.current.has(v.segment.index))
-        && !resultsRef.current.has(v.fingerprint)
+        && !readTrackReadyAudio(readyStoreRef.current, queueTrackId, v.segment.index, v.fingerprint)
         && !failedRef.current.has(v.fingerprint)
         && v.payload.unknown.length === 0)
-      .map((v) => ({ key: v.fingerprint, atSec: v.segment.startSec, index: v.segment.index, view: v }));
+      .map((v) => ({ key: v.fingerprint, atSec: v.segment.startSec, index: v.segment.index, trackId: queueTrackId, view: v }));
     queue.setTasks(tasks);
   }, []);
 
@@ -973,30 +1057,35 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       player.resume();
       setPlaying(true);
       setPaused(false);
-      syncQueue('target');
-      queueRef.current?.start();
+      if (backend.renderSegment) {
+        syncQueue('target');
+        queueRef.current?.start();
+      }
       return;
     }
     if (missing.length) {
       if (!backend.renderSegment) {
-        setError('当前环境未提供合成后端');
-        return;
+        if (missing.length === target.length) {
+          setError('当前没有已就绪的音频，且未提供合成后端');
+          return;
+        }
+      } else {
+        if (backend.canRender && !backend.canRender(renderConfig)) {
+          setError(backend.renderDisabledReason?.(renderConfig, 'play') ?? '当前无法生成音频');
+          return;
+        }
+        if (unknownLyrics.length) {
+          setError(!resolverReady && backend.prepareVoice
+            ? '声库词典未就绪，无法解析无显式音素的歌词'
+            : `音节未解析或未命中：${unknownLyrics.slice(0, 8).join(' ')}（可补显式音素或改发音覆写）`);
+          return;
+        }
+        if (configError) {
+          setError(configError);
+          return;
+        }
+        clearFailedAll();
       }
-      if (backend.canRender && !backend.canRender(renderConfig)) {
-        setError(backend.renderDisabledReason?.(renderConfig, 'play') ?? '当前无法生成音频');
-        return;
-      }
-      if (unknownLyrics.length) {
-        setError(!resolverReady && backend.prepareVoice
-          ? '声库词典未就绪，无法解析无显式音素的歌词'
-          : `音节未解析或未命中：${unknownLyrics.slice(0, 8).join(' ')}（可补显式音素或改发音覆写）`);
-        return;
-      }
-      if (configError) {
-        setError(configError);
-        return;
-      }
-      clearFailedAll();
     }
     const range = playbackWindow({
       totalSeconds,
@@ -1017,10 +1106,14 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       note(target.length ? `${target.length} 段音频已就绪` : `播放 ${audioClips.length} 个音频片段`);
       return;
     }
-    note(`播放 ${target.length} 段，其中 ${missing.length} 段边播边生成`);
-    syncQueue('target');
-    queueRef.current?.start();
-    queueRef.current?.setCursor(range.fromSec, true);
+    if (backend.renderSegment) {
+      note(`播放 ${target.length} 段，其中 ${missing.length} 段边播边生成`);
+      syncQueue('target');
+      queueRef.current?.start();
+      queueRef.current?.setCursor(range.fromSec, true);
+    } else {
+      note(`播放已就绪段，等待宿主补齐其余 ${missing.length} 段音频`);
+    }
   }, [playing, paused, pause, totalSeconds, viewsWithStatus, targetKeys, audioClips, backend, renderConfig, resolverReady, unknownLyrics, configError, voiceId, lexicon.error, doc.tempo, doc.ticksPerBeat, selectionSpan, note, schedule, syncQueue, clearFailedAll]);
 
   const seek = useCallback((seconds: number): void => {
@@ -1217,11 +1310,10 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const current = docRef.current;
     if (id === activeTrackIdRef.current) return;
     if (!current.tracks.some((track) => track.id === id)) return;
-    activeTrackIdRef.current = id;
-    setActiveTrackId(id);
+    switchActiveTrackId(id);
     setSelection(new Set<string>());
     setEditing(null);
-  }, []);
+  }, [switchActiveTrackId]);
 
   const addVocalTrack = useCallback((name?: string): string => {
     const current = docRef.current;
@@ -1229,23 +1321,21 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       stepTick: defaultCurveStep(current.ticksPerBeat),
     });
     commit(addTrackDoc(current, track));
-    activeTrackIdRef.current = track.id;
-    setActiveTrackId(track.id);
+    switchActiveTrackId(track.id);
     setSelection(new Set<string>());
     setEditing(null);
     return track.id;
-  }, [commit]);
+  }, [commit, switchActiveTrackId]);
 
   const addAudioTrack = useCallback((name?: string): string => {
     const current = docRef.current;
     const track = emptyAudioTrack(name?.trim() || suggestTrackName(current, 'audio'));
     commit(addTrackDoc(current, track));
-    activeTrackIdRef.current = track.id;
-    setActiveTrackId(track.id);
+    switchActiveTrackId(track.id);
     setSelection(new Set<string>());
     setEditing(null);
     return track.id;
-  }, [commit]);
+  }, [commit, switchActiveTrackId]);
 
   const renameTrack = useCallback((id: string, name: string): void => {
     const clean = name.trim();
@@ -1267,15 +1357,14 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       commit(next);
       if (activeTrackIdRef.current === id) {
         const fallback = next.tracks[0];
-        activeTrackIdRef.current = fallback.id;
-        setActiveTrackId(fallback.id);
+        switchActiveTrackId(fallback.id);
         setSelection(new Set<string>());
         setEditing(null);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [commit]);
+  }, [commit, switchActiveTrackId]);
 
   const reorderTrack = useCallback((id: string, toIndex: number): void => {
     try {
@@ -1395,8 +1484,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
         durationSec: asset.durationSec,
       });
       commit(next);
-      activeTrackIdRef.current = trackId;
-      setActiveTrackId(trackId);
+      switchActiveTrackId(trackId);
       setSelection(new Set<string>());
       setEditing(null);
       setError('');
@@ -1404,7 +1492,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     } catch (e) {
       setError(`音频导入失败：${e instanceof Error ? e.message : String(e)}`);
     }
-  }, [commit, note, snapFor]);
+  }, [commit, note, snapFor, switchActiveTrackId]);
 
   // ── 文件进出 ──
   const exportMidi = useCallback((): void => {
@@ -1471,8 +1559,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const first = vocals[0] ?? next.tracks[0];
     commit(next);
     if (first) {
-      activeTrackIdRef.current = first.id;
-      setActiveTrackId(first.id);
+      switchActiveTrackId(first.id);
     }
     setSelection(new Set<string>());
     stopViewAnim();
@@ -1482,7 +1569,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     for (const warning of options?.warnings ?? []) note(warning);
     note(options?.message ?? `导入 ${next.name || '未命名'}：${total} 音符 / ${next.tempo}BPM / ${next.ticksPerBeat} PPQ`);
     return true;
-  }, [commit, seek, note, stopViewAnim]);
+  }, [commit, seek, note, stopViewAnim, switchActiveTrackId]);
 
   /** 把已解析的 .mid 候选轨落成可编辑工程（选轨由页面做，解析不丢告警）。 */
   const applyMidi = useCallback((input: MidiImport, trackIndex?: number): void => {
@@ -1725,15 +1812,19 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   }, [viewsWithStatus, backend, renderConfig, ensureItemSyllables, commit, note]);
 
   const clearStaleAudio = useCallback((): void => {
-    const keep = new Set(viewsWithStatus.map((v) => v.fingerprint));
-    const stale = [...results.keys()].filter((key) => !keep.has(key));
-    setResults((prev) => {
-      const next = new Map(prev);
-      for (const key of stale) next.delete(key);
-      return next;
+    const trackId = activeTrackIdRef.current;
+    const currentAtIndex = new Map(viewsWithStatus.map((v) => [v.segment.index, v.fingerprint] as const));
+    let removed = 0;
+    const next = retainTrackReadyAudio(readyStoreRef.current, trackId, (entry, index) => {
+      const curFp = currentAtIndex.get(index);
+      const keep = curFp !== undefined && (entry.fingerprint === undefined || entry.fingerprint === curFp);
+      if (!keep) removed += 1;
+      return keep;
     });
-    note(`清出 ${stale.length} 段过期缓存`);
-  }, [viewsWithStatus, results, note]);
+    readyStoreRef.current = next;
+    setReadyStore(next);
+    note(`清出 ${removed} 段过期缓存`);
+  }, [viewsWithStatus, note]);
 
   // ── 缩放/滚动入口（滚轮 / 键盘 / 工具栏 / 菜单）：缩放走锚点语义（与原即时版逐条一致），
   // 并以 scrollX/scrollY: null 接管该轴上可能在途的滚动动画；滚动入口见 scrollBy ──

@@ -6,25 +6,36 @@
  */
 import { useState } from 'react';
 import type { CSSProperties } from 'react';
-import type { Studio } from './use-score-editor';
+import type { StudioTrack } from '../core/types';
 import { baseColorOf, EDITOR_FONTS, useEditorTheme } from './theme';
 import { IconAdd, IconClose, IconEdit } from './icons';
 
-export default function TrackBar({ studio }: { studio: Studio }) {
+export interface TrackBarProps {
+  tracks: readonly StudioTrack[];
+  activeTrackId?: string;
+  onSelectTrack?(id: string): void;
+  onAddVocalTrack?(): void;
+  onAddAudioTrack?(): void;
+  onRenameTrack?(id: string, name: string): void;
+  onRemoveTrack?(id: string): void;
+}
+
+export default function TrackBar(props: TrackBarProps) {
+  const { tracks, activeTrackId, onSelectTrack, onAddVocalTrack, onAddAudioTrack, onRenameTrack, onRemoveTrack } = props;
   const theme = useEditorTheme();
   const t = theme.tokens;
-  const { doc, activeTrackId } = studio;
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
   const beginRename = (id: string, name: string): void => {
+    if (!onRenameTrack) return;
     setRenamingId(id);
     setDraft(name);
   };
 
   const commitRename = (id: string): void => {
     setRenamingId((current) => (current === id ? null : current));
-    studio.renameTrack(id, draft);
+    onRenameTrack?.(id, draft);
   };
 
   const actionBtn: CSSProperties = {
@@ -45,6 +56,7 @@ export default function TrackBar({ studio }: { studio: Studio }) {
   return (
     <div
       className="os-trackbar"
+      data-track-bar
       data-keep-selection
       style={{
         height: 28,
@@ -63,7 +75,7 @@ export default function TrackBar({ studio }: { studio: Studio }) {
       }}
     >
       <span style={{ fontSize: 10, color: t.textSecondary, marginRight: 2, flexShrink: 0 }}>轨道</span>
-      {doc.tracks.map((track, trackIndex) => {
+      {tracks.map((track, trackIndex) => {
         const active = track.id === activeTrackId;
         const renaming = renamingId === track.id;
         const color = baseColorOf(theme, trackIndex);
@@ -109,8 +121,8 @@ export default function TrackBar({ studio }: { studio: Studio }) {
             ) : (
               <button
                 type="button"
-                onClick={() => studio.setActiveTrack(track.id)}
-                onDoubleClick={() => beginRename(track.id, track.name)}
+                onClick={() => onSelectTrack?.(track.id)}
+                onDoubleClick={onRenameTrack ? () => beginRename(track.id, track.name) : undefined}
                 title={`${track.kind === 'vocal' ? '人声轨' : '音频轨'}：点击切换，双击重命名`}
                 style={{
                   height: 20,
@@ -133,7 +145,7 @@ export default function TrackBar({ studio }: { studio: Studio }) {
                 <span style={{ maxWidth: 108, overflow: 'hidden', textOverflow: 'ellipsis' }}>{track.name}</span>
               </button>
             )}
-            {!renaming && (
+            {!renaming && onRenameTrack && (
               <button
                 type="button"
                 className="os-track-action"
@@ -145,13 +157,13 @@ export default function TrackBar({ studio }: { studio: Studio }) {
                 <IconEdit size={11} />
               </button>
             )}
-            {doc.tracks.length > 1 && (
+            {onRemoveTrack && tracks.length > 1 && (
               <button
                 type="button"
                 className="os-track-action"
                 title="删除轨道"
                 aria-label={`删除 ${track.name}`}
-                onClick={() => studio.removeTrack(track.id)}
+                onClick={() => onRemoveTrack(track.id)}
                 style={actionBtn}
               >
                 <IconClose size={11} />
@@ -160,27 +172,33 @@ export default function TrackBar({ studio }: { studio: Studio }) {
           </div>
         );
       })}
-      <span style={{ width: 1, height: 14, background: t.borderSubtle, margin: '0 2px', flexShrink: 0 }} />
-      <button
-        type="button"
-        className="os-btn"
-        style={{ height: 22, padding: '0 6px', fontSize: 11, flexShrink: 0, background: 'transparent', color: t.textSecondary }}
-        onClick={() => studio.addVocalTrack()}
-        title="新增人声轨（音符 + 歌词 + 参数曲线）"
-      >
-        <IconAdd size={11} />
-        人声
-      </button>
-      <button
-        type="button"
-        className="os-btn"
-        style={{ height: 22, padding: '0 6px', fontSize: 11, flexShrink: 0, background: 'transparent', color: t.textSecondary }}
-        onClick={() => studio.addAudioTrack()}
-        title="新增音频轨（波形片段）"
-      >
-        <IconAdd size={11} />
-        音频
-      </button>
+      {(onAddVocalTrack || onAddAudioTrack) && (
+        <span style={{ width: 1, height: 14, background: t.borderSubtle, margin: '0 2px', flexShrink: 0 }} />
+      )}
+      {onAddVocalTrack && (
+        <button
+          type="button"
+          className="os-btn"
+          style={{ height: 22, padding: '0 6px', fontSize: 11, flexShrink: 0, background: 'transparent', color: t.textSecondary }}
+          onClick={() => onAddVocalTrack()}
+          title="新增人声轨（音符 + 歌词 + 参数曲线）"
+        >
+          <IconAdd size={11} />
+          人声
+        </button>
+      )}
+      {onAddAudioTrack && (
+        <button
+          type="button"
+          className="os-btn"
+          style={{ height: 22, padding: '0 6px', fontSize: 11, flexShrink: 0, background: 'transparent', color: t.textSecondary }}
+          onClick={() => onAddAudioTrack()}
+          title="新增音频轨（波形片段）"
+        >
+          <IconAdd size={11} />
+          音频
+        </button>
+      )}
     </div>
   );
 }

@@ -20,3 +20,4 @@ export * from './core/segment';
 export * from './core/fingerprint';
 export * from './core/osr';
 export * from './core/format';
+export * from './core/audio-ready';

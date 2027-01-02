@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PIANO_ROLL_WINDOW_ID, type CurveValuePoint } from '../src/react/types';
+import {
+  PIANO_ROLL_WINDOW_ID,
+  type CurveGroupScope,
+  type CurveValuePoint,
+  type CurveWindowSpec,
+  type TickInterval,
+} from '../src/react/types';
 import {
   commitCurveWindowStroke,
   createWindowGroupState,
@@ -14,7 +20,6 @@ import {
   windowOpacity,
   type ResolvedCurveWindow,
 } from '../src/react/window-layers';
-import type { Studio } from '../src/react/use-score-editor';
 
 function makeWindow(id: string, extra: Partial<ResolvedCurveWindow> = {}): ResolvedCurveWindow {
   return {
@@ -30,34 +35,46 @@ function makeWindow(id: string, extra: Partial<ResolvedCurveWindow> = {}): Resol
   };
 }
 
-/** 用真实可读写的小曲线存储模拟 studio 边界，测试只断言笔画后的数据结果，不断言内部走哪个写入方法。 */
-function makeCurveStudio(initial: Array<{ id: string; values: Array<number | null> }>, stepTick = 30) {
-  const grid: Array<{ id: string; values: Array<number | null> }> = initial.map((c) => ({ id: c.id, values: [...c.values] }));
-
-  const writeAt = (curveId: string, tick: number, value: number) => {
-    const index = Math.round(tick / stepTick);
-    let entry = grid.find((c) => c.id === curveId);
-    if (!entry) {
-      entry = { id: curveId, values: [] };
-      grid.push(entry);
+/**
+ * 轻量 CurveGroupScope 假对象：paintCurve 与 setCurveValue 写回同一个 backing 数组存储，
+ * 测试只断言最终 tick/values 数据结果，不断言内部走哪个写入方法。
+ */
+function makeScope(
+  backing: Map<string, number[]>,
+  sounding: TickInterval[] = [],
+  stepTick = 30,
+): CurveGroupScope {
+  const writeAt = (curveId: string, tick: number, value: number): void => {
+    let values = backing.get(curveId);
+    if (!values) {
+      values = [];
+      backing.set(curveId, values);
     }
-    while (entry.values.length <= index) entry.values.push(null);
-    entry.values[index] = value;
+    const index = Math.round(tick / stepTick);
+    while (values.length <= index) values.push(null as unknown as number);
+    values[index] = value;
   };
 
-  const api = {
-    curves: { stepTick, curves: grid },
-    setCurveValueAtTick: vi.fn(writeAt),
-    paintCurveLine: vi.fn((curveId: string, points: readonly CurveValuePoint[]) => {
+  return {
+    stepTick,
+    get curves() {
+      return Array.from(backing.entries()).map(([id, values]) => ({ id, values }));
+    },
+    soundingIntervals: sounding,
+    paintCurve(curveId, points) {
       for (const p of points) writeAt(curveId, p.tick, p.value);
-    }),
+    },
+    setCurveValue(curveId, tick, value) {
+      writeAt(curveId, tick, value);
+    },
   };
-
-  return { studio: api as unknown as Studio, grid, api, stepTick };
 }
 
-const valueAtTick = (grid: Array<{ id: string; values: Array<number | null> }>, curveId: string, tick: number, stepTick: number) =>
-  grid.find((c) => c.id === curveId)?.values[Math.round(tick / stepTick)];
+const snapshotBacking = (backing: Map<string, number[]>): Record<string, number[]> =>
+  Object.fromEntries(Array.from(backing.entries()).map(([id, values]) => [id, [...values]]));
+
+const valueAtTick = (backing: Map<string, number[]>, curveId: string, tick: number, stepTick: number) =>
+  backing.get(curveId)?.[Math.round(tick / stepTick)];
 
 describe('resolveCurveWindows / resolveRange', () => {
   it('所有来源的曲线都可用且不重复出现，每项都有可展示的标签与非退化值域', () => {
@@ -265,29 +282,43 @@ describe('valueAxisMapper', () => {
 
 describe('readCurveWindowSamples / commitCurveWindowStroke', () => {
   it('返回绑定曲线的采样，自定义 readValues 优先；无对应数据时返回空采样与有效步长', () => {
-    const { studio } = makeCurveStudio([
-      { id: 'energy', values: [0.1, 0.2, 0.3] },
-      { id: 'pitchCurve', values: [60, 61, 62] },
+    const backing = new Map<string, number[]>([
+      ['energy', [0.1, 0.2, 0.3]],
+      ['pitchCurve', [60, 61, 62]],
     ]);
+    const scope = makeScope(backing, [], 30);
 
-    expect(readCurveWindowSamples({ id: 'energy' }, studio).values).toEqual([0.1, 0.2, 0.3]);
-    expect(readCurveWindowSamples({ id: 'custom', curveId: 'pitchCurve' }, studio).values).toEqual([60, 61, 62]);
+    expect(readCurveWindowSamples({ id: 'energy' }, scope).values).toEqual([0.1, 0.2, 0.3]);
+    expect(readCurveWindowSamples({ id: 'custom', curveId: 'pitchCurve' }, scope).values).toEqual([60, 61, 62]);
 
-    const custom = { stepTick: 15, values: [1, null, 2] };
-    expect(readCurveWindowSamples({ id: 'energy', readValues: () => custom }, studio)).toEqual(custom);
+    // readValues 消费传入的 scope：用 scope 的曲线数据与步长派生自定义采样
+    const seenScopes: CurveGroupScope[] = [];
+    const customSpec: Pick<CurveWindowSpec, 'id' | 'curveId' | 'readValues'> = {
+      id: 'energy',
+      readValues: (s) => {
+        seenScopes.push(s);
+        return { stepTick: s.stepTick / 2, values: [...(s.curves.find((c) => c.id === 'pitchCurve')?.values ?? [])] };
+      },
+    };
+    const customResult = readCurveWindowSamples(customSpec, scope);
+    expect(seenScopes).toEqual([scope]);
+    expect(customResult.stepTick).toBe(15);
+    expect(customResult.values).toEqual([60, 61, 62]);
 
-    const missing = readCurveWindowSamples({ id: 'missing' }, studio);
+    const missing = readCurveWindowSamples({ id: 'missing' }, scope);
     expect(missing.values).toHaveLength(0);
     expect(missing.stepTick).toBeGreaterThan(0);
   });
 
   it('非空笔画写入目标曲线对应 tick 的数据，且不改动其他曲线（只关心最终数据）', () => {
-    const { studio, grid, stepTick } = makeCurveStudio([
-      { id: 'energy', values: [0, 0, 0, 0] },
-      { id: 'other', values: [0.3, 0.3, 0.3, 0.3] },
+    const backing = new Map<string, number[]>([
+      ['energy', [0, 0, 0, 0]],
+      ['other', [0.3, 0.3, 0.3, 0.3]],
     ]);
+    const scope = makeScope(backing, [], 30);
+    const stepTick = scope.stepTick;
     const spec = makeWindow('energy');
-    const otherBefore = [...grid.find((c) => c.id === 'other')!.values];
+    const otherBefore = [...backing.get('other')!];
 
     const strokes: CurveValuePoint[][] = [
       [{ tick: 30, value: 0.7 }],
@@ -298,40 +329,57 @@ describe('readCurveWindowSamples / commitCurveWindowStroke', () => {
       ],
     ];
     for (const points of strokes) {
-      commitCurveWindowStroke(spec, points, studio);
+      commitCurveWindowStroke(spec, points, scope);
       for (const p of points) {
-        expect(valueAtTick(grid, 'energy', p.tick, stepTick)).toBeCloseTo(p.value, 6);
+        expect(valueAtTick(backing, 'energy', p.tick, stepTick)).toBeCloseTo(p.value, 6);
       }
     }
 
-    expect(grid.find((c) => c.id === 'other')!.values).toEqual(otherBefore);
+    expect(backing.get('other')).toEqual(otherBefore);
   });
 
-  it('readonly 或空笔画不改变曲线数据，也不触发任何写入副作用', () => {
-    const { studio, api, grid } = makeCurveStudio([{ id: 'energy', values: [0.1, 0.2] }]);
+  it('readonly 或空笔画不改变曲线数据，也不触发写入', () => {
+    const backing = new Map<string, number[]>([['energy', [0.1, 0.2]]]);
+    const base = makeScope(backing, [], 30);
+    const scope: CurveGroupScope = {
+      ...base,
+      paintCurve: vi.fn(base.paintCurve),
+      setCurveValue: vi.fn(base.setCurveValue),
+    };
+    const writeSpies = [scope.paintCurve, scope.setCurveValue];
     const onPaintLine = vi.fn();
-    const before = JSON.stringify(grid);
+    const before = snapshotBacking(backing);
     const spec = makeWindow('energy');
 
-    commitCurveWindowStroke(spec, [], studio);
-    commitCurveWindowStroke({ ...spec, readonly: true, onPaintLine }, [{ tick: 0, value: 0.8 }], studio);
+    commitCurveWindowStroke(spec, [], scope);
+    commitCurveWindowStroke({ ...spec, readonly: true, onPaintLine }, [{ tick: 0, value: 0.8 }], scope);
 
-    expect(JSON.stringify(grid)).toBe(before);
+    expect(snapshotBacking(backing)).toEqual(before);
     expect(onPaintLine).not.toHaveBeenCalled();
-    expect(api.setCurveValueAtTick).not.toHaveBeenCalled();
-    expect(api.paintCurveLine).not.toHaveBeenCalled();
+    for (const spy of writeSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
   });
 
-  it('提供 onPaintLine 时把笔画交给自定义回调处理', () => {
-    const { studio, grid } = makeCurveStudio([{ id: 'energy', values: [0.1, 0.2] }]);
-    const onPaintLine = vi.fn();
+  it('提供 onPaintLine 时优先交给自定义回调（携带 points 与 scope），不落入默认曲线写入', () => {
+    const backing = new Map<string, number[]>([['energy', [0.1, 0.2]]]);
+    const sounding: TickInterval[] = [{ from: 0, to: 60 }];
+    const scope = makeScope(backing, sounding, 30);
+    const seen: Array<{ points: readonly CurveValuePoint[]; scope: CurveGroupScope }> = [];
+    const onPaintLine: CurveWindowSpec['onPaintLine'] = (points, s) => {
+      seen.push({ points, scope: s });
+      s.setCurveValue('energy', points[0]!.tick + s.stepTick, points[0]!.value + 0.1);
+    };
     const points: CurveValuePoint[] = [{ tick: 0, value: 0.8 }];
-    const before = JSON.stringify(grid);
 
-    commitCurveWindowStroke(makeWindow('energy', { onPaintLine }), points, studio);
+    commitCurveWindowStroke(makeWindow('energy', { onPaintLine }), points, scope);
 
-    expect(onPaintLine).toHaveBeenCalledTimes(1);
-    expect(onPaintLine.mock.calls[0]![0]).toEqual(points);
-    expect(JSON.stringify(grid)).toBe(before);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.points).toEqual(points);
+    expect(seen[0]!.scope).toBe(scope);
+    expect(seen[0]!.scope.soundingIntervals).toEqual(sounding);
+    // 回调内部通过 scope 写入的数据落在 backing 上；未按默认笔画在 tick 0 再写一次 0.8
+    expect(valueAtTick(backing, 'energy', 30, 30)).toBeCloseTo(0.9, 6);
+    expect(backing.get('energy')![0]).toBeCloseTo(0.1, 6);
   });
 });

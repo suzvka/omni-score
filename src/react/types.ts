@@ -191,7 +191,23 @@ export interface LyricInputHookInput {
   trackId: string;
 }
 
+/**
+ * 宿主下发的音频就绪事件（类型化订阅回调）。
+ * segmentIndex 在目标轨道内定位段；audio 为 null 表示撤销该段就绪。
+ */
+export interface AudioReadyEvent {
+  /** 目标轨道 id；缺省表示当前活跃轨道。 */
+  trackId?: string;
+  segmentIndex: number;
+  audio: AudioReadyPcm | null;
+}
+
 export interface EditorBackend {
+  /**
+   * 统一“音频就绪”事件源：宿主在某段可播放音频就绪或撤销时调用 listener（不在乎来源）。
+   * 返回可选退订函数；未返回时由编辑器在解绑/换 backend 时释放监听引用。
+   */
+  onAudioReady?(listener: (event: AudioReadyEvent) => void): void | (() => void);
   /**
    * 歌词输入钩子：用户在歌词栏录入或批量填词时触发（仅覆写歌词触发，覆写音素不触发）。
    * 返回与 noteIds 一一对应的音节文本数组，核心将其写入 note.lyric（音节）并按音节→音素解析重建音节；
