@@ -374,7 +374,7 @@ describe('buildSegmentPayload（显式音节 / 未知 / 语言）', () => {
     expect(payload.unknown).toEqual([]);
   });
 
-  it('空 phonemes 视为非法并标 unknown（进入队列过滤条件），拖音仍按整组时值规划', () => {
+  it('空 phonemes 视为非法并标 unknown（进入队列过滤条件），同 groupId 音符各自独立规划', () => {
     const doc = docWith([
       mk('n1', 0, 1, '空', { syllable: { phonemes: [] } }),
       mk('n2', 1, 1, '好', { syllable: { phonemes: ['zh/h', 'zh/ao'], language: 'zh' } }),
@@ -387,14 +387,13 @@ describe('buildSegmentPayload（显式音节 / 未知 / 语言）', () => {
     });
     nearEach(payload.effective, [1, 0.2, 0.8]);
 
-    // 拖音组：单元时值 = 成员音符 durSec 之和
     const drag = docWith([
       mk('m1', 0, 0.5, '你', { groupId: 'g3', syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' } }),
       mk('m2', 0.5, 0.5, '', { groupId: 'g3' }),
     ]);
     const dragPayload = payloadOf(drag);
-    expect(dragPayload.members).toEqual([['m1', 'm2']]);
-    nearEach(dragPayload.effective, [0.2, 0.8]);
+    expect(dragPayload.members).toEqual([['m1'], ['m2']]);
+    nearEach(dragPayload.effective, [0.1, 0.4, 0.5]);
     expectValidDurations(dragPayload.effective, 1);
   });
 
@@ -555,7 +554,7 @@ describe('宿主三层写接口（automation / user）', () => {
 });
 
 describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
-  it('写入载体、label 原样写入不截断、支持拖音整组绑定', () => {
+  it('写入目标音符音节、label 原样写入不截断、多音符输入各自持有独立副本', () => {
     const single = applySyllableUnits(
       docWith([mk('n1', 0, 1, '', { groupId: 'g1' })]),
       [{ noteIds: ['n1'], phonemes: ['zh/n', 'zh/i'], language: 'ZH', label: '你好' }],
@@ -569,7 +568,6 @@ describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
     });
     nearEach(singlePayload.effective, [0.2, 0.8]);
 
-    // 拖音组：noteIds 顺序无关，音节只落组首载体，成员清空
     const drag = docWith([
       mk('m1', 0, 0.5, '你', { groupId: 'g3', pinyin: 'ni' }),
       mk('m2', 0.5, 0.5, '', { groupId: 'g3', syllable: { phonemes: ['stale'] } }),
@@ -580,14 +578,14 @@ describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
     const [m1, m2] = notesOf(bound);
     expect(m1).toMatchObject({ lyric: '你', pinyin: '', groupId: 'g3' });
     expect(m1!.syllable).toEqual({ phonemes: ['zh/n', 'zh/i'], language: 'zh' });
-    expect(m2).toMatchObject({ lyric: '', pinyin: '' });
-    expect(m2!.syllable).toBeUndefined();
+    expect(m2).toMatchObject({ lyric: '你', groupId: 'g3' });
+    expect(m2!.syllable).toEqual({ phonemes: ['zh/n', 'zh/i'], language: 'zh' });
     const dragPayload = payloadOf(bound);
-    expect(dragPayload.members).toEqual([['m1', 'm2']]);
-    nearEach(dragPayload.effective, [0.2, 0.8]);
+    expect(dragPayload.members).toEqual([['m1'], ['m2']]);
+    nearEach(dragPayload.effective, [0.1, 0.4, 0.1, 0.4]);
   });
 
-  it('拒绝空/非法输入、未知 id、跨组、部分组与重复单元', () => {
+  it('拒绝空/非法输入、未知 id 与重复音符 id，允许跨组或部分选择', () => {
     const doc = docWith([
       mk('m1', 0, 0.5, '你', { groupId: 'g3' }),
       mk('m2', 0.5, 0.5, '', { groupId: 'g3' }),
@@ -598,14 +596,12 @@ describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
     expect(() => applySyllableUnits(doc, [{ noteIds: ['m1', 'm2'], phonemes: ['a', '  '] }])).toThrow();
     expect(() => applySyllableUnits(doc, [{ noteIds: ['missing'], phonemes: ['a'] }])).toThrow();
     expect(() => applySyllableUnits(doc, [{ noteIds: ['m1', 'm1'], phonemes: ['a'] }])).toThrow();
-    expect(() => applySyllableUnits(doc, [{ noteIds: ['m1'], phonemes: ['a'] }])).toThrow();
-    expect(() => applySyllableUnits(doc, [{ noteIds: ['m1', 'm2', 'n1'], phonemes: ['a'] }])).toThrow();
     expect(() => applySyllableUnits(doc, [
-      { noteIds: ['m1', 'm2'], phonemes: ['a'] },
-      { noteIds: ['m1', 'm2'], phonemes: ['b'] },
+      { noteIds: ['m1'], phonemes: ['a'] },
+      { noteIds: ['m1'], phonemes: ['b'] },
     ])).toThrow();
     expect(() => applySyllableUnits(doc, [
-      { noteIds: ['m1', 'm2'], phonemes: ['a'] },
+      { noteIds: ['m1'], phonemes: ['a'] },
       { noteIds: ['n1'], phonemes: ['b'] },
     ])).not.toThrow();
   });
@@ -635,7 +631,7 @@ describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
     expect(notesOf(languageChanged)[0]!.syllable).toEqual({ phonemes: ['zh/n', 'zh/i'], language: 'en' });
   });
 
-  it('首音素或显式语言变化时清理前一相邻单元的 next 偏移', () => {
+  it('写入音节只清理自身签名不符的用户层，不改相邻单元的 user 偏移', () => {
     const seed = setUserBoundaryOffsets(docWith([
       mk('a', 0, 1, '甲', { groupId: 'ga', syllable: { phonemes: ['a', 'b'], language: 'zh' } }),
       mk('b', 1, 1, '乙', { groupId: 'gb', syllable: { phonemes: ['c', 'd'], language: 'zh' } }),
@@ -645,48 +641,39 @@ describe('applySyllableUnits（结构化音节批量写入与校验）', () => {
       { carrierId: 'b', key: '0', offsetRatio: 0.02 },
     ]);
 
-    const firstChanged = applySyllableUnits(seed, [
+    const changed = applySyllableUnits(seed, [
       { noteIds: ['b'], phonemes: ['e', 'd'], language: 'zh' },
     ]);
-    expect(notesOf(firstChanged).find((note) => note.id === 'a')!.syllable?.user?.offsets)
-      .toEqual({ '0': 0.05 });
-    expect(notesOf(firstChanged).find((note) => note.id === 'b')!.syllable?.user).toBeUndefined();
-
-    // 仅第二音素变化：入口边界未变，保留前一单元 next，只清本单元失效用户项
-    const secondChanged = applySyllableUnits(seed, [
-      { noteIds: ['b'], phonemes: ['c', 'e'], language: 'zh' },
-    ]);
-    expect(notesOf(secondChanged).find((note) => note.id === 'a')!.syllable?.user?.offsets)
+    expect(notesOf(changed).find((note) => note.id === 'a')!.syllable?.user?.offsets)
       .toEqual({ [NEXT_BOUNDARY_KEY]: 0.1, '0': 0.05 });
-    expect(notesOf(secondChanged).find((note) => note.id === 'b')!.syllable?.user).toBeUndefined();
+    expect(notesOf(changed).find((note) => note.id === 'b')!.syllable?.user).toBeUndefined();
   });
 });
 
-describe('merge / split 后的载体与预算', () => {
-  it('merge 把发音信息归并到组首载体并清空其他成员', () => {
+describe('merge / split 后的拖音分组信息', () => {
+  it('merge 只统一 groupId，成员各自的歌词与音节保持独立', () => {
     const doc = docWith([
-      mk('a', 0, 0.5, '', { groupId: 'ga' }),
+      mk('a', 0, 0.5, '甲', { groupId: 'ga', syllable: { phonemes: ['j', 'ia'], language: 'zh' } }),
       mk('b', 0.5, 0.5, '好', { groupId: 'gb', syllable: { phonemes: ['h', 'ao'], language: 'zh' } }),
     ]);
     const merged = mergeSelection(doc, new Set(['a', 'b']));
     const [a, b] = notesOf(merged);
-    expect(a).toMatchObject({ id: 'a', groupId: 'ga', lyric: '好', pinyin: '' });
-    expect(a!.syllable).toEqual({ phonemes: ['h', 'ao'], language: 'zh' });
-    expect(b).toMatchObject({ id: 'b', groupId: 'ga', lyric: '', pinyin: '' });
-    expect(b!.syllable).toBeUndefined();
+    expect(a).toMatchObject({ id: 'a', groupId: 'ga', lyric: '甲' });
+    expect(a!.syllable?.phonemes).toEqual(['j', 'ia']);
+    expect(b).toMatchObject({ id: 'b', groupId: 'ga', lyric: '好' });
+    expect(b!.syllable?.phonemes).toEqual(['h', 'ao']);
     const payload = payloadOf(merged);
-    expect(payload.members).toEqual([['a', 'b']]);
-    expect(payload.syllables[0]).toMatchObject({ lyric: '好', phonemes: ['h', 'ao'] });
-    nearEach(payload.effective, [0.2, 0.8]);
+    expect(payload.members).toEqual([['a'], ['b']]);
+    expect(payload.syllables.map((s) => s.phonemes)).toEqual([['j', 'ia'], ['h', 'ao']]);
   });
 
-  it('split 保留旧组首的 syllable，预算变化按比例缩放编辑层且用户层比例不变', () => {
+  it('split 为选中音符分发新 groupId，音节编辑层与用户层不缩放', () => {
     const sig = phonemeUnitSignature(['a', 'b'], 'zh');
     let doc = docWith([
       mk('a', 0, 0.5, '好', { groupId: 'g', syllable: { phonemes: ['a', 'b'], language: 'zh' } }),
-      mk('b', 0.5, 0.5, '', { groupId: 'g' }),
+      mk('b', 0.5, 0.5, '啊', { groupId: 'g', syllable: { phonemes: ['a'], language: 'zh' } }),
     ]);
-    doc = applyAutomationDurations(doc, [{ carrierId: 'a', durations: [0.4, 0.6], signature: sig }]);
+    doc = applyAutomationDurations(doc, [{ carrierId: 'a', durations: [0.2, 0.3], signature: sig }]);
     doc = setUserBoundaryOffsets(doc, [{ carrierId: 'a', key: '0', offsetRatio: 0.1 }]);
 
     const split = splitSelection(doc, new Set(['a', 'b']));
@@ -694,21 +681,15 @@ describe('merge / split 后的载体与预算', () => {
     expect(sa!.groupId).not.toBe('g');
     expect(sb!.groupId).not.toBe('g');
     expect(sa!.groupId).not.toBe(sb!.groupId);
-    expect(sa).toMatchObject({ lyric: '好' });
     nearEach(sa!.syllable!.automation!.durations, [0.2, 0.3]);
     expect(sa!.syllable?.user?.offsets).toEqual({ '0': 0.1 });
-    expect(sb!.syllable).toBeUndefined();
-    expect(sb).toMatchObject({ lyric: '', pinyin: '' });
-    const splitEffective = payloadOf(split).effective;
-    nearEach(splitEffective.slice(0, 2), [0.25, 0.25]);
-    expectValidDurations(splitEffective, 1);
+    expect(sb!.syllable?.phonemes).toEqual(['a']);
 
     const remerged = mergeSelection(split, new Set(['a', 'b']));
     const [ra, rb] = notesOf(remerged);
     expect(ra!.groupId).toBe(sa!.groupId);
     expect(rb!.groupId).toBe(sa!.groupId);
-    nearEach(ra!.syllable!.automation!.durations, [0.4, 0.6]);
-    expect(ra!.syllable?.user?.offsets).toEqual({ '0': 0.1 });
+    nearEach(ra!.syllable!.automation!.durations, [0.2, 0.3]);
   });
 });
 
@@ -736,58 +717,40 @@ describe('缩放与守恒（tempo / 音符 / 拖音组成员）', () => {
     expect(setTempo(doc, 120)).toBe(doc);
   });
 
-  it('resizeNote 等比缩放单音符编辑层，词内转移随音符时长缩放且段和守恒', () => {
+  it('resizeNote 不改写音符已绑音节的 automation 时长与用户层', () => {
     const sig = phonemeUnitSignature(['a', 'b', 'c'], 'zh');
     let doc = docWith([mk('n1', 0, 1, '啊', { syllable: { phonemes: ['a', 'b', 'c'], language: 'zh' } })]);
     doc = applyAutomationDurations(doc, [{ carrierId: 'n1', durations: [0.3, 0.3, 0.4], signature: sig }]);
     doc = setUserBoundaryOffsets(doc, [{ carrierId: 'n1', key: '1', offsetRatio: 0.1 }]);
 
     const longer = resizeNote(doc, 'n1', 2 * TICKS_PER_SEC);
-    nearEach(notesOf(longer)[0]!.syllable!.automation!.durations, [0.6, 0.6, 0.8]);
+    nearEach(notesOf(longer)[0]!.syllable!.automation!.durations, [0.3, 0.3, 0.4]);
     expect(notesOf(longer)[0]!.syllable?.user?.offsets).toEqual({ '1': 0.1 });
-    const longPayload = detailedOf(longer).payload;
-    nearEach(longPayload.effective, [0.6, 0.8, 0.6]);
-    expectValidDurations(longPayload.effective, 2);
 
     const shorter = resizeNote(doc, 'n1', 0.5 * TICKS_PER_SEC);
-    nearEach(notesOf(shorter)[0]!.syllable!.automation!.durations, [0.15, 0.15, 0.2]);
+    nearEach(notesOf(shorter)[0]!.syllable!.automation!.durations, [0.3, 0.3, 0.4]);
     expect(notesOf(shorter)[0]!.syllable?.user?.offsets).toEqual({ '1': 0.1 });
-    const shortPayload = detailedOf(shorter).payload;
-    nearEach(shortPayload.effective, [0.15, 0.2, 0.15]);
-    expectValidDurations(shortPayload.effective, 0.5);
   });
 
-  it('拖音组成员改长（resize / patchNotes / mapNotes）按组总秒缩放并保持段和', () => {
+  it('音符改长（resize / patchNotes / mapNotes）不缩放音节时长层', () => {
     const sig = phonemeUnitSignature(['a', 'b'], 'zh');
     let doc = docWith([
       mk('m1', 0, 1, '啊', { groupId: 'g', syllable: { phonemes: ['a', 'b'], language: 'zh' } }),
-      mk('m2', 1, 1, '', { groupId: 'g' }),
+      mk('m2', 1, 1, '啊', { groupId: 'g', syllable: { phonemes: ['a'], language: 'zh' } }),
     ]);
     doc = applyAutomationDurations(doc, [{ carrierId: 'm1', durations: [0.8, 1.2], signature: sig }]);
-    const basePayload = payloadOf(doc);
-    nearEach(basePayload.effective, [0.8, 1.2]);
-    expectValidDurations(basePayload.effective, 2);
 
-    const resized = resizeNote(doc, 'm2', 3 * TICKS_PER_SEC);
-    nearEach(notesOf(resized)[0]!.syllable!.automation!.durations, [1.2, 1.8]);
-    const resizedPayload = payloadOf(resized);
-    nearEach(resizedPayload.effective, [1.2, 1.8]);
-    expectValidDurations(resizedPayload.effective, 3);
+    const resized = resizeNote(doc, 'm1', 3 * TICKS_PER_SEC);
+    nearEach(notesOf(resized)[0]!.syllable!.automation!.durations, [0.8, 1.2]);
 
-    const patched = patchNotes(resized, new Set(['m2']), { length: 1.5 * TICKS_PER_SEC });
-    nearEach(notesOf(patched)[0]!.syllable!.automation!.durations, [1.0, 1.5]);
-    const patchedPayload = payloadOf(patched);
-    nearEach(patchedPayload.effective, [1.0, 1.5]);
-    expectValidDurations(patchedPayload.effective, 2.5);
+    const patched = patchNotes(resized, new Set(['m1']), { length: 1.5 * TICKS_PER_SEC });
+    nearEach(notesOf(patched)[0]!.syllable!.automation!.durations, [0.8, 1.2]);
 
-    const mapped = mapNotes(patched, new Set(['m2']), (note) => ({
+    const mapped = mapNotes(patched, new Set(['m1']), (note) => ({
       ...note,
       length: note.length + TICKS_PER_SEC,
     }));
-    nearEach(notesOf(mapped)[0]!.syllable!.automation!.durations, [1.4, 2.1]);
-    const mappedPayload = payloadOf(mapped);
-    nearEach(mappedPayload.effective, [1.4, 2.1]);
-    expectValidDurations(mappedPayload.effective, 3.5);
+    nearEach(notesOf(mapped)[0]!.syllable!.automation!.durations, [0.8, 1.2]);
   });
 
   it('脏文档中存储预算与当前音符不一致时按当前时值归一并守恒', () => {
@@ -807,19 +770,20 @@ describe('缩放与守恒（tempo / 音符 / 拖音组成员）', () => {
   });
 });
 
-describe('歌词/拼音修改清空旧音节（纯 doc-op）', () => {
-  it('setLyric / setPinyin 清空整组旧 syllable 并保留多字符文本', () => {
+describe('歌词覆写与拼音兼容字段（纯 doc-op）', () => {
+  it('setLyric 只重建目标音符音节，同 groupId 另一音符不受影响；setPinyin 保留音节', () => {
     const doc = docWith([
       mk('a', 0, 0.5, '你', { groupId: 'g', pinyin: 'ni', syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' } }),
-      mk('b', 0.5, 0.5, '', { groupId: 'g', syllable: { phonemes: ['stale'] } }),
+      mk('b', 0.5, 0.5, '好', { groupId: 'g', syllable: { phonemes: ['stale'] } }),
     ]);
     const lyricNext = setLyric(doc, 'a', ' 你好呀 ');
-    expect(notesOf(lyricNext).every((note) => note.syllable === undefined)).toBe(true);
     expect(notesOf(lyricNext)[0]).toMatchObject({ lyric: '你好呀', pinyin: '' });
+    expect(notesOf(lyricNext)[0].syllable?.phonemes).toEqual(['SP']);
+    expect(notesOf(lyricNext)[1]!.syllable).toEqual({ phonemes: ['stale'] });
 
     const pinyinNext = setPinyin(doc, 'a', ' HAO ');
-    expect(notesOf(pinyinNext).every((note) => note.syllable === undefined)).toBe(true);
     expect(notesOf(pinyinNext)[0]).toMatchObject({ lyric: '你', pinyin: 'hao' });
+    expect(notesOf(pinyinNext)[0].syllable).toEqual({ phonemes: ['zh/n', 'zh/i'], language: 'zh' });
   });
 });
 

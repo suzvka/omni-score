@@ -84,8 +84,7 @@ function readLegacyPlan(note: StudioNote): LegacyNotePhonemePlan | undefined {
 /**
  * 把 [from, to) 选区内的音符解析成无空洞、无重叠的发音序列。
  * 跨越选区边界的音符按完整长度取（不切断音节）；首音符起点即序列原点。
- * 拖音组：发音信息挂在 group 上（显示 lyric/pinyin 或显式 syllable.phonemes），
- * 组内后续音符不是休止；音节只落在组内第一个发音音符（载体）上。
+ * 一音符一音节：groupId 只作拖音分组标签保留，不参与合并或决定发音归属。
  *
  * 多轨文档里只解析指定的人声轨（trackId 缺省 = 第一条人声轨）；
  * 该轨的参数曲线网格随解析结果一并带出（供后续切段切片）。
@@ -96,22 +95,8 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
   const trackNotes = track?.notes ?? [];
   const curves = track?.curves ?? emptyCurves(defaultCurveStep(ticksPerBeat));
   const picked = sortNotes(trackNotes).filter((n) => n.start < to && n.start + n.length > from && n.length > 0);
-  const groupVoice = new Map<string, { lyric: string; pinyin: string; language?: string; syllable?: SyllableSpec; legacyPlan?: LegacyNotePhonemePlan }>();
-  for (const note of picked) {
-    const explicit = note.syllable !== undefined;
-    if ((note.lyric.trim() === '' && !explicit) || groupVoice.has(note.groupId)) continue;
-    const legacyPlan = readLegacyPlan(note);
-    groupVoice.set(note.groupId, {
-      lyric: note.lyric.trim(),
-      pinyin: note.pinyin.trim(),
-      ...(note.language !== undefined ? { language: note.language } : {}),
-      ...(explicit ? { syllable: note.syllable } : {}),
-      ...(legacyPlan ? { legacyPlan } : {}),
-    });
-  }
   const notes: TimelineNote[] = [];
   const dropped: string[] = [];
-  const voiced = new Set<string>();
   // 序列原点 = 解析窗口起点（studio 全局恒 0）：时间基准必须与首音符解耦，
   // 否则删除首个音符会让播放头/段起点整体平移（播放头视觉右跳、段排程错位）。
   const origin = from;
@@ -127,10 +112,9 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
       // 服务端 applyDuration 随即拒单（“cannot fill the alignment group”）。
       notes.push(gapRest(cursor, note.start, tempo, ticksPerBeat, origin, notes[notes.length - 1]?.midi ?? note.midi));
     }
-    const voice = groupVoice.get(note.groupId);
-    const rest = voice === undefined;
-    const carrier = !rest && !voiced.has(note.groupId);
-    if (!rest) voiced.add(note.groupId);
+    const explicit = note.syllable !== undefined;
+    const rest = !explicit && note.lyric.trim() === '';
+    const legacyPlan = readLegacyPlan(note);
     notes.push({
       id: note.id,
       synthetic: false,
@@ -140,12 +124,12 @@ export function resolveTimeline(doc: StudioDoc, from: number, to: number, trackI
       startSec: tickToSec(note.start - origin, tempo, ticksPerBeat),
       durSec: tickToSec(note.length, tempo, ticksPerBeat),
       midi: note.midi,
-      lyric: carrier ? voice.lyric : '',
-      pinyin: carrier ? voice.pinyin : '',
-      groupId: rest ? `gap:${note.start}` : note.groupId,
-      ...(carrier && voice.language !== undefined ? { language: voice.language } : {}),
-      ...(carrier && voice.syllable ? { syllable: voice.syllable } : {}),
-      ...(carrier && voice.legacyPlan ? { legacyPlan: voice.legacyPlan } : {}),
+      lyric: note.lyric,
+      pinyin: note.pinyin,
+      groupId: note.groupId,
+      ...(note.language !== undefined ? { language: note.language } : {}),
+      ...(explicit && note.syllable ? { syllable: note.syllable } : {}),
+      ...(legacyPlan ? { legacyPlan } : {}),
     });
     cursor = note.start + note.length;
   }

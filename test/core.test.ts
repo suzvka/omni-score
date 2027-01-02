@@ -137,12 +137,12 @@ describe('timeline resolution', () => {
     expect(resolved.notes[1].midi).toBe(60);
   });
 
-  it('keeps a drag group voiced on its carrier note only', () => {
+  it('groupId 只作拖音分组标签保留，各音符歌词与发音归属独立', () => {
     const carrier = mk(0, 480, 60, '长', 'group');
-    const held = mk(480, 480, 62, '', 'group');
-    const resolved = resolveTimeline(studioDoc(carrier, held), FULL.from, FULL.to);
+    const second = mk(480, 480, 62, '音', 'group');
+    const resolved = resolveTimeline(studioDoc(carrier, second), FULL.from, FULL.to);
     expect(resolved.notes.map((n) => n.rest)).toEqual([false, false]);
-    expect(resolved.notes.map((n) => n.lyric)).toEqual(['长', '']);
+    expect(resolved.notes.map((n) => n.lyric)).toEqual(['长', '音']);
     expect(resolved.notes.map((n) => n.groupId)).toEqual(['group', 'group']);
   });
 
@@ -271,25 +271,19 @@ describe('edge padding helpers', () => {
     expect(trimEdgePhonemes(layout.phonemeDurations, 1, 1)).toHaveLength(4);
   });
 
-  it('段首/段尾已是休止时不叠补边距，拖音组音符预算覆盖完整', () => {
+  it('段首/段尾已是休止时不叠补边距，段总预算守恒', () => {
     const r0 = mk(0, 240, 60, '');
     const a = mk(240, 240, 60, '你');
-    const aTail = mk(480, 240, 62, '', a.groupId);
-    const endRest = mk(720, 240, 62, '');
-    const [segment] = splitSegments(resolveTimeline(studioDoc(r0, a, aTail, endRest), FULL.from, FULL.to), 1);
+    const endRest = mk(480, 240, 62, '');
+    const [segment] = splitSegments(resolveTimeline(studioDoc(r0, a, endRest), FULL.from, FULL.to), 1);
     const resolver: SyllableResolver = () => ({ pinyin: 'ni', tokens: ['zh/n', 'zh/i'], unknown: false });
     const payload = buildSegmentPayload(segment, resolver);
     const layout = buildPhrasePhonemeLayout(segment.notes, payload);
     expect(layout.headPadSeconds).toBe(0);
     expect(layout.tailPadSeconds).toBe(0);
     expect(layout.phonemes.map((p) => p.token)).toEqual(['SP', 'zh/n', 'zh/i', 'SP']);
-    expect(layout.groups).toEqual([
-      { phonemes: 2, notes: 1 }, // 原有首休止 SP 同样收首声母 n，n 在首唱音符拍点前结束
-      { phonemes: 1, notes: 2 }, // [i] 词覆盖拖音两音符，时长预算为两音符之和
-      { phonemes: 1, notes: 1 },
-    ]);
-    expect(layout.notes[1]!.duration + layout.notes[2]!.duration).toBeCloseTo(0.5, 9);
-    expect(layout.phonemeDurations.reduce((sum, v) => sum + v, 0)).toBeCloseTo(1.0, 9);
+    expect(layout.notes.reduce((sum, n) => sum + n.duration, 0)).toBeCloseTo(0.75, 9);
+    expect(layout.phonemeDurations.reduce((sum, v) => sum + v, 0)).toBeCloseTo(0.75, 9);
   });
 });
 
@@ -534,44 +528,46 @@ describe('note resize hit policy', () => {
 });
 
 describe('doc operations', () => {
-  it('merges a selection onto one group and can split it back', () => {
+  it('merge 只合并 groupId 分组信息、保留各音符歌词，split 重新分发 groupId', () => {
     const a = mk(0, 480, 60, '长');
-    const b = mk(480, 480, 62, '长');
+    const b = mk(480, 480, 62, '啊');
     const doc = studioDoc(a, b);
     const merged = mergeSelection(doc, new Set([a.id, b.id]));
     expect(notesOf(merged).map((n) => n.groupId)).toEqual([a.groupId, a.groupId]);
-    expect(notesOf(merged).map((n) => n.lyric)).toEqual(['长', '']);
+    expect(notesOf(merged).map((n) => n.lyric)).toEqual(['长', '啊']);
     const resolved = resolveTimeline(merged, FULL.from, FULL.to);
     expect(resolved.notes.every((n) => !n.rest)).toBe(true);
 
     const split = splitSelection(merged, new Set([a.id, b.id]));
     expect(new Set(notesOf(split).map((n) => n.groupId)).size).toBe(2);
-    expect(notesOf(split).map((n) => n.lyric)).toEqual(['长', '']);
+    expect(notesOf(split).map((n) => n.lyric)).toEqual(['长', '啊']);
   });
 
-  it('refuses to merge a silent selection', () => {
+  it('单音符选区不执行 merge', () => {
     const a = mk(0, 480, 60);
-    const b = mk(480, 480, 60);
-    const doc = studioDoc(a, b);
-    expect(mergeSelection(doc, new Set([a.id, b.id]))).toBe(doc);
+    const doc = studioDoc(a);
+    expect(mergeSelection(doc, new Set([a.id]))).toBe(doc);
   });
 
-  it('keeps the full trimmed lyric and resets override and syllable', () => {
+  it('setLyric 覆写重建目标音符音节并清拼音字段；setPinyin 仅写兼容字段不动音节', () => {
     const note = mk(0, 480, 60, '你');
     const doc = studioDoc({
       ...note,
       pinyin: 'ni',
       syllable: { phonemes: ['zh/n', 'zh/i'], language: 'zh' },
     });
-    const next = setLyric(doc, note.id, '  很好  ');
+    const next = setLyric(doc, note.id, '  很好  ', undefined, {
+      resolve: (s) => ({ pinyin: s, tokens: s === '很好' ? ['h', 'en'] : ['SP'], unknown: false }),
+    });
     expect(notesOf(next)[0].lyric).toBe('很好');
     expect(notesOf(next)[0].pinyin).toBe('');
-    expect(notesOf(next)[0].syllable).toBeUndefined();
+    expect(notesOf(next)[0].syllable?.phonemes).toEqual(['h', 'en']);
+    expect(notesOf(next)[0].syllable!.automation!.durations.reduce((a, b) => a + b, 0)).toBeCloseTo(0.5, 9);
     expect(setLyric(doc, note.id, note.lyric)).toBe(doc);
 
     const overridden = setPinyin(doc, note.id, ' Hǎo ');
     expect(notesOf(overridden)[0].pinyin).toBe('hǎo');
-    expect(notesOf(overridden)[0].syllable).toBeUndefined();
+    expect(notesOf(overridden)[0].syllable).toEqual({ phonemes: ['zh/n', 'zh/i'], language: 'zh' });
   });
 
   it('fills lyrics in timeline order regardless of selection order', () => {
@@ -594,10 +590,11 @@ describe('doc operations', () => {
     );
     const next = fillLyrics(doc, new Set([a.id, b.id, c.id]), [' 很好 ', '呵']);
     expect(notesOf(next).find((n) => n.id === a.id)).toMatchObject({ lyric: '很好', pinyin: '' });
-    expect(notesOf(next).find((n) => n.id === a.id)!.syllable).toBeUndefined();
+    expect(notesOf(next).find((n) => n.id === a.id)!.syllable?.phonemes).toEqual(['SP']);
     expect(notesOf(next).find((n) => n.id === b.id)).toMatchObject({ lyric: '呵', pinyin: '' });
-    expect(notesOf(next).find((n) => n.id === b.id)!.syllable).toBeUndefined();
+    expect(notesOf(next).find((n) => n.id === b.id)!.syllable?.phonemes).toEqual(['SP']);
     expect(notesOf(next).find((n) => n.id === c.id)).toMatchObject({ lyric: '留', pinyin: '' });
+    expect(notesOf(next).find((n) => n.id === c.id)!.syllable).toBeUndefined();
   });
 
   it('returns the same doc for empty lyrics or empty selection', () => {
@@ -651,17 +648,14 @@ describe('segment payload layer', () => {
     ]);
   });
 
-  it('maps a drag group onto both member notes', () => {
-    const notes = [mk(0, 480, 60, '你', 'drag'), mk(480, 480, 62, '', 'drag')];
+  it('同 groupId 的多个音符仍映射为各自独立的音节单元', () => {
+    const notes = [mk(0, 480, 60, '你', 'drag'), mk(480, 480, 62, '你', 'drag')];
     const { segment, payload } = payloadOf(studioDoc(...notes));
     const views = groupViews(segment, payload.syllables, payload.members);
-    expect(views).toHaveLength(1);
-    expect(views[0].ids).toEqual([notes[0].id, notes[1].id]);
-    expect(views[0].lyric).toBe('你');
-    expect(views[0].phonemes).toEqual(['zh/n', 'zh/i']);
-    expect(views[0].startSec).toBeCloseTo(0, 9);
-    expect(views[0].endSec).toBeCloseTo(1, 9);
-    expect(views[0].rest).toBe(false);
+    expect(views).toHaveLength(2);
+    expect(views.map((v) => v.ids)).toEqual([[notes[0].id], [notes[1].id]]);
+    expect(views.map((v) => v.phonemes)).toEqual([['zh/n', 'zh/i'], ['zh/n', 'zh/i']]);
+    expect(views.every((v) => !v.rest)).toBe(true);
   });
 
   it('marks rests with the SP phoneme and keeps groups aligned', () => {

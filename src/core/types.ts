@@ -50,6 +50,8 @@ export interface SyllableSpec {
   phonemes: string[];
   /** 单元默示语言（带 lang/ 前缀的 token 由宿主按前缀解析 wire language）。 */
   language?: string;
+  /** 音节→音素解析未命中的兜底占位标记（显式覆写音素后清除）。 */
+  unknown?: boolean;
   automation?: PhonemeAutomationLayer;
   user?: PhonemeUserLayer;
 }
@@ -67,15 +69,15 @@ export interface StudioNote {
   /** 长度 tick，>0。 */
   length: number;
   midi: number;
-  /** 显示标签 / 宿主 G2P 输入；空 = 休止。不再截断为单码点。 */
+  /** 音节文本（音节-音素体系的音节输入）/ 显示标签。 */
   lyric: string;
-  /** 发音覆写（宿主 G2P 输入，如拼音）；空 = 按 lyric 解析。 */
+  /** 旧版汉字-拼音流程兼容字段；核心音节-音素解析不读取。 */
   pinyin: string;
   /** 音符级语言覆写（低于 syllable.language，高于 track.language）。 */
   language?: string;
-  /** 拖音合并：同组相邻音符共用一个音节（契约 groups 的 notes>1）。 */
+  /** 拖音分组信息（仅分组标签，不合并音节）。 */
   groupId: string;
-  /** 结构化音节与时长计划（只有组首载体音符的该字段会被读取）。 */
+  /** 该音符独立绑定的结构化音节（一音符一音节）。 */
   syllable?: SyllableSpec;
 }
 

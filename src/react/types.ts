@@ -9,8 +9,9 @@ import type { CSSProperties, ReactNode } from 'react';
 import type { PhonemeAutomationLayer, PhonemeUserLayer, Segment, StudioDoc, SyllableSpec } from '../core/types';
 import type { SegmentPayload, SyllableResolver } from '../core/segment';
 import type { TickInterval } from '../core/edge-padding';
+import type { AudioReadyPcm, AudioReadyStatus } from '../core/audio-ready';
 
-export type { TickInterval };
+export type { TickInterval, AudioReadyPcm, AudioReadyStatus };
 import type { Studio } from './use-score-editor';
 import type { EditorThemeMode } from './theme';
 
@@ -51,6 +52,18 @@ export interface CurveValuePoint {
   value: number;
 }
 
+/**
+ * 曲线组层（WindowGroup 归属某轨道后）提供给曲线的窄作用域。
+ * 曲线层只通过它读写曲线与读取发声区间，不接触轨道对象或完整 Studio。
+ */
+export interface CurveGroupScope {
+  readonly stepTick: number;
+  readonly curves: ReadonlyArray<{ id: string; values: readonly number[] }>;
+  readonly soundingIntervals: readonly TickInterval[];
+  paintCurve(curveId: string, points: readonly CurveValuePoint[]): void;
+  setCurveValue(curveId: string, tick: number, value: number): void;
+}
+
 /** 曲线窗口渲染上下文：x 按共享时间轴映射，y 按该曲线窗口自身的值域或音高映射。 */
 export interface CurveWindowContext {
   xOf: (tick: number) => number;
@@ -61,7 +74,8 @@ export interface CurveWindowContext {
   grid: { left: number; top: number; width: number; height: number };
   viewportTicks: { from: number; to: number };
   focused: boolean;
-  studio: Studio;
+  /** 曲线组层预解析好的采样（自定义 render 直接消费，无需回查轨道）。 */
+  samples: { stepTick: number; values: readonly (number | null)[] };
   /** 时间轴可见区间（tick）：null = 常显；数组 = 仅在这些区间显示（默认折线已应用，自定义 render 可自行消费）。 */
   visibleIntervals: readonly TickInterval[] | null;
 }
@@ -70,7 +84,7 @@ export interface CurveWindowContext {
 export type CurveVisibilityPolicy =
   | { type: 'sounding' }
   | { type: 'intervals'; intervals: readonly TickInterval[] }
-  | ((ctx: { studio: Studio; soundingIntervals: readonly TickInterval[] }) => readonly TickInterval[]);
+  | ((ctx: { scope: CurveGroupScope; soundingIntervals: readonly TickInterval[] }) => readonly TickInterval[]);
 
 /**
  * 曲线窗口描述：既可作为独立主窗口占满主画布，也可作为子窗口叠加在其他主窗口上。
@@ -98,10 +112,10 @@ export interface CurveWindowSpec {
   readonly?: boolean;
   /** 基于时间轴的显示/隐藏策略（缺省常显；默认折线在区间外断开并按边界插值收口，只影响显示不改数据）。 */
   visibility?: CurveVisibilityPolicy;
-  /** 自定义采样读取（不填则读取绑定的 track.curves 曲线）。 */
-  readValues?: (studio: Studio) => { stepTick: number; values: Array<number | null> } | null;
-  /** 自定义画笔提交（松手一次调用；不填则写绑定的 track.curves 曲线，走内置撤销栈）。 */
-  onPaintLine?: (points: readonly CurveValuePoint[], studio: Studio) => void;
+  /** 自定义采样读取（不填则读取所属曲线组绑定轨道的曲线）。 */
+  readValues?: (scope: CurveGroupScope) => { stepTick: number; values: Array<number | null> } | null;
+  /** 自定义画笔提交（松手一次调用；不填则写所属曲线组绑定轨道的曲线）。 */
+  onPaintLine?: (points: readonly CurveValuePoint[], scope: CurveGroupScope) => void;
   /**
    * 自定义 Konva 绘制内容（不填则用内置折线/锚点渲染 readValues 采样）。
    * 返回节点应保持自身基准不透明度，焦点/非焦点不透明度由外层 Group/Layer 统一施加。
@@ -168,8 +182,24 @@ export interface VoicePrepStatus {
   entries?: number;
 }
 
+export interface LyricInputHookInput {
+  /** 用户原始输入文本（单音符歌词栏文本或批量填词整段文本）。 */
+  text: string;
+  /** 目标音符 id（批量填词按时间顺序排列，与返回音节数组逐位对齐）。 */
+  noteIds: readonly string[];
+  /** 目标人声轨 id。 */
+  trackId: string;
+}
+
 export interface EditorBackend {
-  /** 可选 G2P：歌词/覆写 → 音素 token（同步；未就绪返回 unknown 即可）。显式 syllable 模式可不提供。 */
+  /**
+   * 歌词输入钩子：用户在歌词栏录入或批量填词时触发（仅覆写歌词触发，覆写音素不触发）。
+   * 返回与 noteIds 一一对应的音节文本数组，核心将其写入 note.lyric（音节）并按音节→音素解析重建音节；
+   * 采用「汉字→拼音」流程的宿主可在钩子内把汉字转成音节/拼音字符串返回。
+   * 返回 undefined 表示不转换，按默认规则处理原始输入（单音符取 trim 原文，批量填词按空白切分）。
+   */
+  lyricInput?(input: LyricInputHookInput): readonly string[] | undefined;
+  /** 可选 G2P（音节→音素）：音节文本 → 音素 token（同步；未就绪返回 unknown 即可）。显式 syllable 模式可不提供。 */
   resolveSyllable?: SyllableResolver;
   /** 多音字候选（有则歌词编辑器显示候选；仅依赖 resolveSyllable 的宿主使用）。 */
   pinyinCandidates?(lyric: string): string[];
@@ -208,6 +238,12 @@ export interface UseScoreEditorOptions {
   restSplitSeconds?: number;
   /** 本地偏好键前缀（默认 'omni-score'）。 */
   storagePrefix?: string;
+  /** 受控当前活跃轨 id：提供时编辑器以它为准，setActiveTrack 通过 onActiveTrackChange 回传。 */
+  activeTrackId?: string;
+  /** 非受控模式下初始活跃轨 id（缺省取 tracks[0]）。 */
+  defaultActiveTrackId?: string;
+  /** 用户或内部请求切换活跃轨时的回调（新增/删除/MIDI 导入导致的切轨同样触发）。 */
+  onActiveTrackChange?(id: string): void;
   /**
    * 提交前变换钩子：内部每次用户编辑 commit 前同步调用一次（纯函数）。
    * 宿主可在 next 上同步修改自己的扩展数据（如 `curveLayers`）以响应音符变化；返回 prev 可取消本次提交。

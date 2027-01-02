@@ -20,7 +20,6 @@ import {
   resizeNote as resizeNoteOp,
   fillLyrics as fillLyricsDoc,
   setLyric,
-  setPinyin,
   setTempo as setTempoDoc,
   shiftNotes,
   splitSelection,
@@ -66,6 +65,7 @@ import {
   buildSegmentPayloadDetailed,
   groupViews,
   segmentPhonemeSequenceKey,
+  validSequencePositions,
   type GroupView,
   type PhonemeBlock,
   type PhonemeBoundaryView,
@@ -74,6 +74,7 @@ import {
 } from '../core/segment';
 import { phrasePhonemeLane, soundingTickIntervalsFromSegments } from '../core/edge-padding';
 import { rewriteGroupPhonemeToken, splitPhonemeTokenPrefix } from '../core/phoneme-token';
+import { resolveLyricInput } from './lyric-input';
 import type { SegmentPhonemePlanResult } from '../core/phonemes';
 import { defaultFingerprint } from '../core/fingerprint';
 import { RenderQueue, type QueueItem } from './render-queue';
@@ -289,7 +290,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     snapEnabled: true,
     tool: 'draw',
   });
-  const [editing, setEditing] = useState<{ id: string; field: 'lyric' | 'pinyin' } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; field: 'lyric' } | null>(null);
   /** PianoRoll 回报的网格区尺寸（px），供 zoom 做视口中心锚定；动画器经 ref 读实时值，state 供渲染消费者（预览区）订阅。 */
   const rollViewportRef = useRef({ gridW: 600, gridH: 400 });
   const [rollViewport, setRollViewportState] = useState({ gridW: 600, gridH: 400 });
@@ -1053,48 +1054,16 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
   // 新画音符的默认长度（tick）：跟随最近 resize 过的音符；从未调整过时用四分之一音符（1 拍）
   const drawLengthRef = useRef<number | null>(null);
 
-  /** 纯歌词/拼音操作清掉旧 syllable 后，同步调用宿主 G2P 生成并写入结构化音节（同一次 commit）。 */
-  const materializeSyllables = useCallback((
-    nextDoc: StudioDoc,
-    targetIds: ReadonlySet<string>,
-    trackId?: string,
-  ): StudioDoc => {
-    const resolver = backendRef.current.resolveSyllable;
-    if (!resolver || !targetIds.size) return nextDoc;
-    const track = findVocalTrack(nextDoc, trackId);
-    if (!track) return nextDoc;
-    const sorted = [...track.notes].sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const byGroup = new Map<string, StudioNote[]>();
-    for (const note of sorted) {
-      const list = byGroup.get(note.groupId) ?? [];
-      list.push(note);
-      byGroup.set(note.groupId, list);
-    }
-    const units: SyllableUnitInput[] = [];
-    const handled = new Set<string>();
-    const fallbackLanguage = track.language ?? language ?? 'zh';
-    const languageClean = fallbackLanguage.trim().toLowerCase() || undefined;
-    for (const note of sorted) {
-      if (!targetIds.has(note.id)) continue;
-      const members = byGroup.get(note.groupId) ?? [note];
-      if (handled.has(note.groupId)) continue;
-      handled.add(note.groupId);
-      if (members.some((member) => member.syllable !== undefined)) continue;
-      const voiceNote = members.find((member) => member.lyric.trim() !== '');
-      if (!voiceNote) continue;
-      const hit = resolver(voiceNote.lyric, voiceNote.pinyin);
-      if (!hit || hit.unknown) continue;
-      if (!Array.isArray(hit.tokens) || hit.tokens.length === 0) continue;
-      if (!hit.tokens.every((token) => typeof token === 'string' && token.trim() !== '')) continue;
-      units.push({
-        noteIds: members.map((member) => member.id),
-        phonemes: hit.tokens,
-        ...(languageClean ? { language: languageClean } : {}),
-        label: voiceNote.lyric,
-      });
-    }
-    return units.length ? applySyllableUnits(nextDoc, units, trackId) : nextDoc;
-  }, [language]);
+  /** 链接组件参数：音节→音素 resolver（不读拼音字段）、轨道/缺省语言与断段阈值。 */
+  const linkOptions = useCallback((trackId?: string) => {
+    const track = findVocalTrack(docRef.current, trackId);
+    const lang = (track?.language ?? language ?? 'zh').trim().toLowerCase() || undefined;
+    return {
+      resolve: backendRef.current.resolveSyllable,
+      ...(lang ? { language: lang } : {}),
+      restSplitSeconds,
+    };
+  }, [language, restSplitSeconds]);
 
   /** 把当前视图中已解析但尚未落盘（旧文档 fallback 歌词）的音节写进文档，供时长编辑/预测挂载计划。 */
   const ensureItemSyllables = useCallback((baseDoc: StudioDoc, item: SegmentView): StudioDoc => {
@@ -1125,66 +1094,56 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     const length = Math.max(1, drawLengthRef.current ?? doc.ticksPerBeat);
     const snapped = Math.max(0, snapFor(start));
     const created = makeNote(snapped, length, midi, DEFAULT_NOTE_LYRIC);
-    let next = addNotes(doc, [created], trackId);
-    next = materializeSyllables(next, new Set([created.id]), trackId);
+    const next = addNotes(doc, [created], trackId, linkOptions(trackId));
     commit(next);
     setSelection(new Set([created.id]));
     setEditing(null);
     getStudioPlayer().audition(midi);
     return { id: created.id, start: created.start, length: created.length, midi: created.midi };
-  }, [commit, snapFor, materializeSyllables]);
+  }, [commit, snapFor, linkOptions]);
 
   const moveSelection = useCallback((ids: ReadonlySet<string>, deltaTick: number, deltaMidi: number): void => {
-    commit(shiftNotes(docRef.current, ids, deltaTick, deltaMidi, activeVocalIdRef.current));
-  }, [commit]);
+    const trackId = activeVocalIdRef.current;
+    commit(shiftNotes(docRef.current, ids, deltaTick, deltaMidi, trackId, linkOptions(trackId)));
+  }, [commit, linkOptions]);
 
-  /** 歌词 + 发音覆写同一次提交：改词清旧音节并同步宿主 G2P 重新写入（一次撤销回退）。 */
-  const patchText = useCallback((id: string, lyricValue: string, pinyinValue?: string): void => {
+  /** 覆写歌词（音节输入）：先经宿主 lyricInput 钩子（可选汉字→音节转换），再重建音节序列。 */
+  const patchText = useCallback((id: string, lyricValue: string): void => {
     const base = docRef.current;
     const trackId = activeVocalIdRef.current;
-    let next = setLyric(base, id, lyricValue, trackId);
-    if (pinyinValue !== undefined) next = setPinyin(next, id, pinyinValue, trackId);
-    if (next === base) return;
-    next = materializeSyllables(next, new Set([id]), trackId);
-    commit(next);
-  }, [commit, materializeSyllables]);
+    if (!trackId) return;
+    const [syllableText = ''] = resolveLyricInput(backendRef.current.lyricInput, lyricValue, [id], trackId);
+    const next = setLyric(base, id, syllableText, trackId, linkOptions(trackId));
+    if (next !== base) commit(next);
+  }, [commit, linkOptions]);
 
   const patchLyric = useCallback((id: string, value: string): void => {
     patchText(id, value);
   }, [patchText]);
 
-  const patchPinyin = useCallback((id: string, value: string): void => {
-    const base = docRef.current;
-    const trackId = activeVocalIdRef.current;
-    let next = setPinyin(base, id, value, trackId);
-    if (next === base) return;
-    next = materializeSyllables(next, new Set([id]), trackId);
-    commit(next);
-  }, [commit, materializeSyllables]);
-
-  /** 选区批量填词：文本按空白分段逐个填入，随宿主 G2P 一次提交整单撤销。 */
+  /** 选区批量填词：经宿主 lyricInput 钩子（若有）或空白分段得到逐音符音节文本，一次提交整单撤销。 */
   const fillLyrics = useCallback((ids: ReadonlySet<string>, text: string): void => {
-    const lyrics = text.trim().split(/\s+/).filter(Boolean);
-    if (!lyrics.length) return;
     const base = docRef.current;
     const trackId = activeVocalIdRef.current;
-    let next = fillLyricsDoc(base, ids, lyrics, trackId);
-    if (next === base) return;
-    next = materializeSyllables(next, ids, trackId);
-    commit(next);
-  }, [commit, materializeSyllables]);
+    if (!trackId) return;
+    const track = findVocalTrack(base, trackId);
+    if (!track) return;
+    const targets = track.notes
+      .filter((note) => ids.has(note.id))
+      .sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const noteIds = targets.map((note) => note.id);
+    const lyrics = resolveLyricInput(backendRef.current.lyricInput, text, noteIds, trackId);
+    if (!lyrics.length) return;
+    const next = fillLyricsDoc(base, ids, lyrics, trackId, linkOptions(trackId));
+    if (next !== base) commit(next);
+  }, [commit, linkOptions]);
 
   const mergeGroups = useCallback((): void => {
-    const base = docRef.current;
-    const trackId = activeVocalIdRef.current;
     const selected = new Set(selection);
-    let next = mergeSelection(base, selected, trackId);
-    if (next === base) return;
-    next = materializeSyllables(next, selected, trackId);
-    commit(next);
-  }, [selection, commit, materializeSyllables]);
+    commit(mergeSelection(docRef.current, selected, activeVocalIdRef.current));
+  }, [selection, commit]);
 
-  /** 歌词或拼音回车后移到相邻音符；Shift+Enter 回退。 */
+  /** 歌词回车后移到相邻音符；Shift+Enter 回退。 */
   const advanceEditing = useCallback((id: string, backwards = false): void => {
     const ordered = [...(findVocalTrack(docRef.current, activeVocalIdRef.current)?.notes ?? [])].sort((a, b) => a.start - b.start || (a.id < b.id ? -1 : 1));
     const index = ordered.findIndex((n) => n.id === id);
@@ -1199,30 +1158,32 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
 
   const removeSelection = useCallback((): void => {
     if (!selection.size) return;
-    commit(deleteNotes(docRef.current, selection, activeVocalIdRef.current));
+    const trackId = activeVocalIdRef.current;
+    commit(deleteNotes(docRef.current, selection, trackId, linkOptions(trackId)));
     setSelection(new Set<string>());
-  }, [selection, commit]);
+  }, [selection, commit, linkOptions]);
 
   /** 右键删除/滑动连删：逐个删除，selection 里同步剔除，避免残留死 id。 */
   const removeNotes = useCallback((ids: readonly string[]): void => {
     if (!ids.length) return;
-    commit(deleteNotes(docRef.current, new Set(ids), activeVocalIdRef.current));
+    const trackId = activeVocalIdRef.current;
+    commit(deleteNotes(docRef.current, new Set(ids), trackId, linkOptions(trackId)));
     setSelection((prev) => {
       const next = new Set(prev);
       for (const id of ids) next.delete(id);
       return next;
     });
-  }, [commit]);
+  }, [commit, linkOptions]);
 
   const nudgeSelection = useCallback((deltaTick: number, deltaMidi: number): void => {
     if (!selection.size || (!deltaTick && !deltaMidi)) return;
     const trackId = activeVocalIdRef.current;
-    commit(shiftNotes(docRef.current, selection, deltaTick, deltaMidi, trackId));
+    commit(shiftNotes(docRef.current, selection, deltaTick, deltaMidi, trackId, linkOptions(trackId)));
     if (deltaMidi) {
       const first = (findVocalTrack(docRef.current, trackId)?.notes ?? []).find((item) => selection.has(item.id));
       if (first) getStudioPlayer().audition(first.midi);
     }
-  }, [selection, commit]);
+  }, [selection, commit, linkOptions]);
 
   const selectBox = useCallback((fromTick: number, toTick: number, midiA: number, midiB: number, additive: boolean): void => {
     const lo = Math.min(fromTick, toTick);
@@ -1546,39 +1507,6 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     });
   }, [replaceDoc]);
 
-  /** 给定候选文档重建某段的音素条布局（与 views 同一套 payload/lane 派生口径，含显式序列位置）。 */
-  const buildLaneForDoc = useCallback((nextDoc: StudioDoc, segmentIndex: number) => {
-    const trackId = activeVocalIdRef.current;
-    if (!trackId) return null;
-    const nextTrack = findVocalTrack(nextDoc, trackId);
-    const nextSegments = splitSegments(resolveTimeline(nextDoc, 0, MAX_TICK, trackId), restSplitSeconds);
-    const segment = nextSegments.find((s) => s.index === segmentIndex);
-    if (!segment) return null;
-    const sequenceKey = segmentPhonemeSequenceKey(segment);
-    const stored = sequenceKey ? nextTrack?.phonemeSequences?.[sequenceKey] : undefined;
-    const detailed = buildSegmentPayloadDetailed(segment, resolve, {
-      language,
-      trackLanguage: nextTrack?.language,
-      curveLayers: nextTrack?.curveLayers,
-      ...(stored ? { sequencePositions: stored } : {}),
-    });
-    const groups = groupViews(segment, detailed.payload.syllables, detailed.payload.members);
-    const lane = phrasePhonemeLane(groups, segment.notes, detailed.payload, detailed.plan, {
-      language,
-      trackLanguage: nextTrack?.language,
-    });
-    return {
-      segment,
-      payload: detailed.payload,
-      plan: detailed.plan,
-      groups,
-      blocks: lane.blocks,
-      boundaries: lane.boundaries,
-      headBoundary: lane.headBoundary,
-      tailBoundary: lane.tailBoundary,
-    };
-  }, [resolve, restSplitSeconds, language]);
-
   /** 拖拽音素共享边界：直接写入显式序列边界位置（序列自身即真相），其余边界纹丝不动。 */
   const adjustPhonemeBoundary = useCallback((segmentIndex: number, blockIndex: number, boundarySec: number): void => {
     const item = viewsWithStatus.find((v) => v.segment.index === segmentIndex);
@@ -1633,7 +1561,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     note(`段 ${item.segment.index + 1} ${edge === 'head' ? '句首' : '句尾'}音素边界 ${desired.toFixed(3)}s`);
   }, [viewsWithStatus, commit, note]);
 
-  /** 重写单个非休止音素 token（可带 lang/ 前缀）：显式固化整段序列边界位置，所有音素时长保持不变。 */
+  /** 重写单个非休止音素 token：只改该 token，所有音素位置/时长与其余音节数据保持不变。 */
   const rewritePhoneme = useCallback((carrierId: string, tokenIndex: number, nextToken: string): boolean => {
     const clean = nextToken.trim();
     if (!clean || /\s/.test(clean) || !splitPhonemeTokenPrefix(clean).name) {
@@ -1680,38 +1608,31 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     }
     if (curTokens[tokenIndex] === clean) return true;
 
-    const unitDurations = item.blocks.filter((b) => b.groupIndex === block.groupIndex).map((b) => b.durSec);
     const targetPositions = sequencePositionsOf(item);
     const trackId = activeVocalIdRef.current;
     const sequenceKey = segmentPhonemeSequenceKey(item.segment);
-    const base = ensureItemSyllables(docRef.current, item);
+    const stored = sequenceKey ? findVocalTrack(docRef.current, trackId)?.phonemeSequences?.[sequenceKey] : undefined;
     try {
+      const rawBase = docRef.current;
+      const carrier = findVocalTrack(rawBase, trackId)?.notes.find((n) => n.id === carrierId);
+      const base = carrier && !carrier.syllable
+        ? applySyllableUnits(rawBase, [{
+            noteIds: [carrierId],
+            phonemes: curTokens,
+            language: item.payload.syllables[block.groupIndex]?.language,
+          }], trackId)
+        : rawBase;
       let next = rewriteGroupPhonemeToken(base, {
         carrierId,
         tokenIndex,
         token: clean,
         basePhonemes: curTokens,
         language: item.payload.syllables[block.groupIndex]?.language,
-        automationDurations: unitDurations,
       }, trackId);
-      if (sequenceKey) {
-        next = setPhonemeSequencePositions(
-          next, sequenceKey, targetPositions, trackId,
-          unitSyncFromPositions(item.groups, item.payload.syllables, targetPositions),
-        );
+      if (sequenceKey && !validSequencePositions(stored, item.blocks.length)) {
+        next = setPhonemeSequencePositions(next, sequenceKey, targetPositions, trackId);
       }
-      if (next !== base) {
-        const l1 = buildLaneForDoc(next, item.segment.index);
-        if (!l1 || l1.blocks.length !== item.blocks.length) {
-          throw new Error('该 token 组合改变了音素序列结构，无法保持当前音素时长');
-        }
-        l1.blocks.forEach((blk, j) => {
-          if (Math.abs(blk.startSec - targetPositions[j]!) > 1e-6 || Math.abs(blk.durSec - (targetPositions[j + 1]! - targetPositions[j]!)) > 1e-6) {
-            throw new Error('该 token 组合改变了音素词结构，无法保持当前音素时长');
-          }
-        });
-      }
-      commit(next);
+      if (next !== rawBase) commit(next);
       setError('');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1719,7 +1640,7 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     }
     note(`音素已重写为「${clean}」`);
     return true;
-  }, [viewsWithStatus, ensureItemSyllables, buildLaneForDoc, commit, note]);
+  }, [viewsWithStatus, commit, note]);
 
   /** 手动触发音素时长预测（音符右键菜单）：整段原子校验后写编辑层，保留用户层相对编辑。 */
   const predictPhonemes = useCallback(async (noteIds: readonly string[]): Promise<void> => {
@@ -1981,7 +1902,6 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
     createNote,
     moveSelection,
     patchLyric,
-    patchPinyin,
     patchText,
     fillLyrics,
     advanceEditing,
@@ -1996,7 +1916,10 @@ export function useScoreEditor(options: UseScoreEditorOptions) {
       const resized = (findVocalTrack(docRef.current, trackId)?.notes ?? []).find((item) => item.id === id);
       if (resized) drawLengthRef.current = resized.length;
     },
-    patchNotes: (ids: ReadonlySet<string>, fn: (note: StudioNote) => StudioNote) => commit(mapNotes(docRef.current, ids, fn, activeVocalIdRef.current)),
+    patchNotes: (ids: ReadonlySet<string>, fn: (note: StudioNote) => StudioNote) => {
+      const trackId = activeVocalIdRef.current;
+      commit(mapNotes(docRef.current, ids, fn, trackId, linkOptions(trackId)));
+    },
     mergeGroups,
     splitGroups: () => commit(splitSelection(docRef.current, new Set(selection), activeVocalIdRef.current)),
     setActiveTrack,

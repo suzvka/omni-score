@@ -12,20 +12,22 @@ import { findVocalTrack, requireVocalTrack, updateVocalTrack } from './tracks';
 import { audioClipEndTick } from './audio';
 import {
   noteId,
-  type LegacyNotePhonemePlan,
   type StudioDoc,
   type StudioNote,
   type SyllableSpec,
   type VocalTrack,
 } from './types';
 import {
-  NEXT_BOUNDARY_KEY,
-  boundaryKey,
   isValidBoundaryKey,
   phonemeUnitSignature,
   validAutomationLayer,
   validUserOffsets,
 } from './phonemes';
+import {
+  createSyllableForLyric,
+  reconcileSyllableSequences,
+  type NoteSyllableLinkOptions,
+} from './note-syllable-link';
 
 export type NotePatch = Partial<Pick<StudioNote, 'start' | 'length' | 'midi' | 'lyric' | 'pinyin' | 'groupId' | 'syllable'>>;
 
@@ -63,79 +65,34 @@ function mapTrackNotes(
   });
 }
 
-function stripPronunciation(note: StudioNote): StudioNote {
-  const raw = note as StudioNote & { phonemes?: LegacyNotePhonemePlan };
-  if (!('syllable' in raw) && !('phonemes' in raw)) return note;
-  const { syllable: _syllable, phonemes: _legacy, ...rest } = raw;
-  return rest;
+function cleanLang(language: string | undefined): string | undefined {
+  const clean = language?.trim().toLowerCase() ?? '';
+  return clean ? clean : undefined;
 }
 
-function groupSeconds(notes: readonly StudioNote[], doc: StudioDoc): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const note of notes) {
-    const sec = tickToSec(note.length, doc.tempo, doc.ticksPerBeat);
-    map.set(note.groupId, (map.get(note.groupId) ?? 0) + sec);
-  }
-  return map;
+function lyricOptions(track: VocalTrack | undefined, options: NoteSyllableLinkOptions): NoteSyllableLinkOptions {
+  return { ...options, language: cleanLang(track?.language) ?? cleanLang(options.language) };
 }
 
-/**
- * 外界直接调整音符/拖音组总时长时，按新旧组总秒数比例缩放同引用音节的编辑层。
- * 只缩放“旧文档里同一个 syllable 对象引用”迁移到新组的载体：若编辑函数本身替换了
- * syllable（新写 token/层），视为调用方已按新预算写好，不重复缩放。
- */
-function scaleAutomationsForDurationChange(
+function startDeltaSec(prevStart: number, nextStart: number, doc: StudioDoc): number {
+  return tickToSec(nextStart - prevStart, doc.tempo, doc.ticksPerBeat);
+}
+
+export function addNotes(
   doc: StudioDoc,
-  oldNotes: readonly StudioNote[],
-  newNotes: StudioNote[],
-): StudioNote[] {
-  const oldGroupSec = groupSeconds(oldNotes, doc);
-  const newGroupSec = groupSeconds(newNotes, doc);
-  const oldSyllableGroup = new Map<SyllableSpec, number>();
-  for (const note of oldNotes) {
-    if (!note.syllable) continue;
-    const sec = oldGroupSec.get(note.groupId) ?? 0;
-    if (!oldSyllableGroup.has(note.syllable)) oldSyllableGroup.set(note.syllable, sec);
-  }
-  let changed = false;
-  const next = newNotes.map((note) => {
-    if (!note.syllable?.automation) return note;
-    const oldU = oldSyllableGroup.get(note.syllable);
-    const newU = newGroupSec.get(note.groupId);
-    if (oldU === undefined || newU === undefined || oldU <= 0 || newU <= 0) return note;
-    if (Math.abs(newU - oldU) < 1e-12) return note;
-    const factor = newU / oldU;
-    if (!Number.isFinite(factor) || factor <= 0) return note;
-    changed = true;
-    return {
-      ...note,
-      syllable: {
-        ...note.syllable,
-        automation: {
-          ...note.syllable.automation,
-          durations: note.syllable.automation.durations.map((value) => value * factor),
-        },
-      },
-    };
-  });
-  return changed ? next : newNotes;
-}
-
-function updateNotesWithScaling(
-  doc: StudioDoc,
-  trackId: string | undefined,
-  fn: (notes: StudioNote[]) => StudioNote[],
+  notes: StudioNote[],
+  trackId?: string,
+  options: NoteSyllableLinkOptions = {},
 ): StudioDoc {
-  return updateVocalTrack(doc, trackId, (track) => {
-    const nextNotes = fn(track.notes);
-    if (nextNotes === track.notes) return track;
-    const scaled = scaleAutomationsForDurationChange(doc, track.notes, nextNotes);
-    return { ...track, notes: scaled };
-  });
-}
-
-export function addNotes(doc: StudioDoc, notes: StudioNote[], trackId?: string): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (existing) => [...existing, ...notes]);
+  if (!notes.length) return doc;
+  const track = requireVocalTrack(doc, trackId);
+  const lang = lyricOptions(track, options).language;
+  const added = notes.map((note) => (note.syllable
+    ? note
+    : { ...note, syllable: createSyllableForLyric(note.lyric, lang, options.resolve) }));
+  const nextNotes = [...track.notes, ...added];
+  const initIds = new Set(added.map((note) => note.id));
+  return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options);
 }
 
 function scaleTempoAutomation(track: VocalTrack, factor: number): VocalTrack {
@@ -167,162 +124,192 @@ export function setTempo(doc: StudioDoc, bpm: number): StudioDoc {
   return { ...doc, tempo, tracks };
 }
 
-export function deleteNotes(doc: StudioDoc, ids: ReadonlySet<string>, trackId?: string): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (notes) => notes.filter((note) => !ids.has(note.id)));
+export function deleteNotes(
+  doc: StudioDoc,
+  ids: ReadonlySet<string>,
+  trackId?: string,
+  options: NoteSyllableLinkOptions = {},
+): StudioDoc {
+  const track = requireVocalTrack(doc, trackId);
+  if (!track.notes.some((note) => ids.has(note.id))) return doc;
+  const nextNotes = track.notes.filter((note) => !ids.has(note.id));
+  return reconcileSyllableSequences(doc, nextNotes, track.id, new Set(), options);
 }
 
-/** 批量改属性（拖拽/缩放提交、移调、改音高、宿主写 syllable）。 */
+/** 批量改属性（拖拽/缩放提交、移调、改音高）。改起点平移音节序列，改长不动音素时长。 */
 export function patchNotes(
   doc: StudioDoc,
   ids: ReadonlySet<string>,
   patch: NotePatch,
   trackId?: string,
+  options: NoteSyllableLinkOptions = {},
 ): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (notes) => notes.map((note) => (ids.has(note.id) ? { ...note, ...patch } : note)));
+  const track = requireVocalTrack(doc, trackId);
+  const lang = lyricOptions(track, options).language;
+  const initIds = new Set<string>();
+  const shiftById = new Map<string, number>();
+  let changed = false;
+  const nextNotes = track.notes.map((note) => {
+    if (!ids.has(note.id)) return note;
+    const next = { ...note, ...patch };
+    const lyricChanged = patch.lyric !== undefined && patch.lyric !== note.lyric;
+    if (patch.lyric !== undefined && lyricChanged) {
+      next.pinyin = '';
+      next.syllable = createSyllableForLyric(next.lyric, lang, options.resolve);
+      initIds.add(note.id);
+    } else if (patch.syllable !== undefined) {
+      initIds.add(note.id);
+    }
+    if (next.start !== note.start) {
+      shiftById.set(note.id, startDeltaSec(note.start, next.start, doc));
+    }
+    if (patch.syllable === undefined && !lyricChanged && next.start === note.start && next.length === note.length && next.midi === note.midi && next.pinyin === note.pinyin) {
+      return note;
+    }
+    changed = true;
+    return next;
+  });
+  if (!changed) return doc;
+  return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options, shiftById);
 }
 
-/** 逐音符差异化更新（拖拽结束按吸附后的绝对位置回写）。 */
+/** 逐音符差异化更新（拖拽结束按吸附后的绝对位置回写）：起点变化刚性平移音节位置。 */
 export function mapNotes(
   doc: StudioDoc,
   ids: ReadonlySet<string>,
   fn: (note: StudioNote) => StudioNote,
   trackId?: string,
+  options: NoteSyllableLinkOptions = {},
 ): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (notes) => notes.map((note) => (ids.has(note.id) ? fn(note) : note)));
+  const track = requireVocalTrack(doc, trackId);
+  const shiftById = new Map<string, number>();
+  const initIds = new Set<string>();
+  let changed = false;
+  const nextNotes = track.notes.map((note) => {
+    if (!ids.has(note.id)) return note;
+    const next = fn(note);
+    if (next.start !== note.start) shiftById.set(note.id, startDeltaSec(note.start, next.start, doc));
+    if (next.syllable !== note.syllable && next.syllable && note.syllable && next.syllable.phonemes.length !== note.syllable.phonemes.length) {
+      initIds.add(note.id);
+    }
+    if (next === note) return note;
+    changed = true;
+    return next;
+  });
+  if (!changed) return doc;
+  return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options, shiftById);
 }
 
-/** 位移：保持组内关系，只改起点与音高；长度不变。 */
+/** 位移：改起点与音高，长度不变；起点平移同步平移音节序列，音素时长不变。 */
 export function shiftNotes(
   doc: StudioDoc,
   ids: ReadonlySet<string>,
   deltaTick: number,
   deltaMidi: number,
   trackId?: string,
+  options: NoteSyllableLinkOptions = {},
 ): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (notes) => notes.map((note) => (
-    ids.has(note.id)
-      ? {
-          ...note,
-          start: Math.max(0, note.start + deltaTick),
-          midi: Math.min(127, Math.max(0, note.midi + deltaMidi)),
-        }
+  return mapNotes(doc, ids, (note) => ({
+    ...note,
+    start: Math.max(0, note.start + deltaTick),
+    midi: Math.min(127, Math.max(0, note.midi + deltaMidi)),
+  }), trackId, options);
+}
+
+/** 改长（右边缘拖拽）；长度下限 1 tick。不影响已建音节的音素位置与时长。 */
+export function resizeNote(doc: StudioDoc, id: string, endTick: number, trackId?: string): StudioDoc {
+  return mapTrackNotes(doc, trackId, (notes) => notes.map((note) => (
+    note.id === id && Math.max(1, endTick - note.start) !== note.length
+      ? { ...note, length: Math.max(1, endTick - note.start) }
       : note
   )));
 }
 
-/** 改长（右边缘拖拽）；长度下限 1 tick。 */
-export function resizeNote(doc: StudioDoc, id: string, endTick: number, trackId?: string): StudioDoc {
-  return updateNotesWithScaling(doc, trackId, (notes) => notes.map((note) => (
-    note.id === id ? { ...note, length: Math.max(1, endTick - note.start) } : note
-  )));
-}
-
 /**
- * 合并拖音：选中音符共用首音符的 groupId，歌词/结构化音节移到组首（拖音组首载体），
- * 其余 lyric/pinyin/syllable 清空。全无可发音歌词/音节的选区不合。
+ * 拖音分组合并：选中音符统一 groupId（拖音分组信息），各音符的歌词与音节保持独立不动。
  */
 export function mergeSelection(doc: StudioDoc, ids: ReadonlySet<string>, trackId?: string): StudioDoc {
   return updateVocalTrack(doc, trackId, (track) => {
     const picked = sortNotes(track.notes.filter((note) => ids.has(note.id)));
     if (picked.length < 2) return track;
-    const source = picked.find((note) => note.lyric.trim() !== '' || note.syllable !== undefined);
-    if (!source) return track;
-    const leader = picked[0]!;
-    const groupId = leader.groupId;
-    const sourceSyllable = source.syllable;
-    const nextNotes = track.notes.map((note) => {
-      if (!ids.has(note.id)) return note;
-      if (note.id === leader.id) {
-        const base = stripPronunciation(note);
-        return {
-          ...base,
-          groupId,
-          lyric: source.lyric,
-          pinyin: source.pinyin,
-          ...(sourceSyllable ? { syllable: sourceSyllable } : {}),
-        };
-      }
-      const base = stripPronunciation(note);
-      return { ...base, groupId, lyric: '', pinyin: '' };
-    });
-    return { ...track, notes: scaleAutomationsForDurationChange(doc, track.notes, nextNotes) };
+    const groupId = picked[0]!.groupId;
+    if (picked.every((note) => note.groupId === groupId)) return track;
+    return {
+      ...track,
+      notes: track.notes.map((note) => (ids.has(note.id) ? { ...note, groupId } : note)),
+    };
   });
 }
 
-/** 拆分：每个选中音符重获独立组；每个旧组选区里按时间首音保留自身携带的发音信息。 */
+/** 拖音分组拆分：每个选中音符获得独立的新 groupId，各自 syllable 与音素序列不受影响。 */
 export function splitSelection(doc: StudioDoc, ids: ReadonlySet<string>, trackId?: string): StudioDoc {
   return updateVocalTrack(doc, trackId, (track) => {
-    const byGroup = new Map<string, StudioNote[]>();
-    for (const note of sortNotes(track.notes)) {
-      if (!ids.has(note.id)) continue;
-      const list = byGroup.get(note.groupId) ?? [];
-      list.push(note);
-      byGroup.set(note.groupId, list);
-    }
-    const nextNotes = track.notes.map((note) => {
-      if (!ids.has(note.id)) return note;
-      const group = byGroup.get(note.groupId) ?? [note];
-      const leader = group[0];
-      if (leader && leader.id === note.id) {
-        return { ...note, groupId: noteId() };
-      }
-      const base = stripPronunciation(note);
-      return { ...base, groupId: noteId(), lyric: '', pinyin: '' };
-    });
-    return { ...track, notes: scaleAutomationsForDurationChange(doc, track.notes, nextNotes) };
+    const picked = sortNotes(track.notes.filter((note) => ids.has(note.id)));
+    if (!picked.length) return track;
+    const nextIds = new Map(picked.map((note) => [note.id, noteId()]));
+    return {
+      ...track,
+      notes: track.notes.map((note) => (nextIds.has(note.id) ? { ...note, groupId: nextIds.get(note.id)! } : note)),
+    };
   });
 }
 
-/** 歌词录入：保留完整 trim 文本（不再截成单码点），改字复位拼音覆写并清整组旧音节/旧时长层。 */
-export function setLyric(doc: StudioDoc, id: string, lyric: string, trackId?: string): StudioDoc {
+/**
+ * 覆写歌词（音节文本）：仅作用于目标音符，清空旧拼音兼容字段并按新音节文本重建 syllable，
+ * 序列位置重置为音符区间均分，同轨其它音节位置时长不变。
+ */
+export function setLyric(
+  doc: StudioDoc,
+  id: string,
+  lyric: string,
+  trackId?: string,
+  options: NoteSyllableLinkOptions = {},
+): StudioDoc {
   const clean = lyric.trim();
-  return mapTrackNotes(doc, trackId, (notes) => {
-    const target = notes.find((note) => note.id === id);
-    if (!target || target.lyric === clean) return notes;
-    return notes.map((note) => {
-      if (note.groupId === target.groupId) {
-        if (note.id === id) return { ...stripPronunciation(note), lyric: clean, pinyin: '' };
-        return { ...stripPronunciation(note), lyric: '', pinyin: '' };
-      }
-      return note;
-    });
-  });
+  const track = requireVocalTrack(doc, trackId);
+  const target = track.notes.find((note) => note.id === id);
+  if (!target || (target.lyric === clean && target.syllable)) return doc;
+  const lang = lyricOptions(track, options).language;
+  const nextNotes = track.notes.map((note) => (note.id === id
+    ? { ...note, lyric: clean, pinyin: '', syllable: createSyllableForLyric(clean, lang, options.resolve) }
+    : note));
+  return reconcileSyllableSequences(doc, nextNotes, track.id, new Set([id]), options);
 }
 
-/** 批量填词：选区音符按时间排序与歌词逐位对齐；保留完整词/音节文本，清旧音节与拼音覆写。 */
-export function fillLyrics(doc: StudioDoc, ids: ReadonlySet<string>, lyrics: readonly string[], trackId?: string): StudioDoc {
-  return updateVocalTrack(doc, trackId, (track) => {
-    const target = sortNotes(track.notes.filter((note) => ids.has(note.id)));
-    if (!target.length || !lyrics.length) return track;
-    const byId = new Map<string, string>();
-    for (let i = 0; i < Math.min(target.length, lyrics.length); i += 1) {
-      byId.set(target[i]!.id, lyrics[i]!.trim());
-    }
-    let changed = false;
-    const nextNotes = track.notes.map((note) => {
-      const lyric = byId.get(note.id);
-      if (lyric === undefined) return note;
-      const hasPronunciation = note.syllable !== undefined || 'phonemes' in note;
-      if (note.lyric === lyric && note.pinyin === '' && !hasPronunciation) return note;
-      changed = true;
-      return { ...stripPronunciation(note), lyric, pinyin: '' };
-    });
-    return changed ? { ...track, notes: nextNotes } : track;
+/** 批量填词（音节文本）：按时间排序逐位写入目标音符并重建各自音节，未覆盖音符不受影响。 */
+export function fillLyrics(
+  doc: StudioDoc,
+  ids: ReadonlySet<string>,
+  lyrics: readonly string[],
+  trackId?: string,
+  options: NoteSyllableLinkOptions = {},
+): StudioDoc {
+  const track = requireVocalTrack(doc, trackId);
+  const target = sortNotes(track.notes.filter((note) => ids.has(note.id)));
+  if (!target.length || !lyrics.length) return doc;
+  const byId = new Map<string, string>();
+  for (let i = 0; i < Math.min(target.length, lyrics.length); i += 1) {
+    byId.set(target[i]!.id, lyrics[i]!.trim());
+  }
+  const lang = lyricOptions(track, options).language;
+  const initIds = new Set<string>();
+  const nextNotes = track.notes.map((note) => {
+    const lyric = byId.get(note.id);
+    if (lyric === undefined || (note.lyric === lyric && note.syllable)) return note;
+    initIds.add(note.id);
+    return { ...note, lyric, pinyin: '', syllable: createSyllableForLyric(lyric, lang, options.resolve) };
   });
+  if (!initIds.size) return doc;
+  return reconcileSyllableSequences(doc, nextNotes, track.id, initIds, options);
 }
 
+/** 旧版拼音兼容字段写入：只更新字段本身，不清除也不重建音节，不改序列位置。 */
 export function setPinyin(doc: StudioDoc, id: string, pinyin: string, trackId?: string): StudioDoc {
   const clean = pinyin.trim().toLowerCase();
   return mapTrackNotes(doc, trackId, (notes) => {
     const target = notes.find((note) => note.id === id);
     if (!target || target.pinyin === clean) return notes;
-    return notes.map((note) => {
-      if (note.groupId === target.groupId) {
-        if (note.id === id) return { ...stripPronunciation(note), pinyin: clean };
-        return stripPronunciation(note);
-      }
-      return note;
-    });
+    return notes.map((note) => (note.id === id ? { ...note, pinyin: clean } : note));
   });
 }
 
@@ -332,37 +319,16 @@ function normalizeLanguage(language: string | undefined): string | undefined {
 }
 
 /**
- * 宿主批量写入结构化音节（按既有拖音组完整覆盖 noteIds）：
- * - 校验非空 token、同组、时间连续且覆盖整组；
- * - 音节挂组首载体；其余成员清 lyric/pinyin/syllable；
- * - token/显式语言签名不变时保留有效时长层；首音素变化时清理前一相邻单元的 next 偏移。
+ * 宿主/调用方按 noteIds 写入结构化音节：每个目标音符独立持有自己的音节副本，
+ * 不改动未列出的音符，也不要求整组 groupId 覆盖。签名不变时保留各音符自身有效时长/偏移层。
  */
 export function applySyllableUnits(doc: StudioDoc, inputs: readonly SyllableUnitInput[], trackId?: string): StudioDoc {
   if (!inputs.length) return doc;
   return updateVocalTrack(doc, trackId, (track) => {
-    const sorted = sortNotes(track.notes);
-    const byId = new Map(sorted.map((note) => [note.id, note]));
-    const groupsById = new Map<string, StudioNote[]>();
-    for (const note of sorted) {
-      const list = groupsById.get(note.groupId) ?? [];
-      list.push(note);
-      groupsById.set(note.groupId, list);
-    }
-
-    interface PreparedInput {
-      carrierId: string;
-      groupId: string;
-      memberIds: string[];
-      phonemes: string[];
-      language?: string;
-      label?: string;
-      spec: SyllableSpec;
-      enteringChanged: boolean;
-    }
-
-    const prepared: PreparedInput[] = [];
+    const byId = new Map(track.notes.map((note) => [note.id, note]));
+    const labelById = new Map<string, string>();
+    const specsById = new Map<string, SyllableSpec>();
     const seenNotes = new Set<string>();
-    const seenGroups = new Set<string>();
 
     for (const [index, input] of inputs.entries()) {
       if (!Array.isArray(input.noteIds) || input.noteIds.length === 0) {
@@ -374,115 +340,42 @@ export function applySyllableUnits(doc: StudioDoc, inputs: readonly SyllableUnit
       if (!input.phonemes.every((token) => typeof token === 'string' && token.trim() !== '')) {
         throw new Error(`applySyllableUnits[${index}]: phonemes contains an empty token`);
       }
-      if (new Set(input.noteIds).size !== input.noteIds.length) {
-        throw new Error(`applySyllableUnits[${index}]: duplicate note id in noteIds`);
-      }
       for (const id of input.noteIds) {
         if (seenNotes.has(id)) throw new Error(`applySyllableUnits[${index}]: note ${id} appears in multiple units`);
         seenNotes.add(id);
         if (!byId.has(id)) throw new Error(`applySyllableUnits[${index}]: unknown note id ${id}`);
       }
-      const members = sortNotes(input.noteIds.map((id) => byId.get(id)!));
-      const groupId = members[0]!.groupId;
-      if (members.some((note) => note.groupId !== groupId)) {
-        throw new Error(`applySyllableUnits[${index}]: noteIds must share one groupId`);
-      }
-      if (seenGroups.has(groupId)) throw new Error(`applySyllableUnits[${index}]: group ${groupId} appears multiple times`);
-      seenGroups.add(groupId);
-      const completeGroup = groupsById.get(groupId) ?? [];
-      const completeIds = completeGroup.map((note) => note.id);
-      if (completeIds.length !== members.length || completeIds.some((id, i) => id !== members[i]!.id)) {
-        throw new Error(`applySyllableUnits[${index}]: noteIds must cover the whole contiguous group ${groupId}`);
-      }
       const language = normalizeLanguage(input.language);
       const phonemes = [...input.phonemes];
       const signature = phonemeUnitSignature(phonemes, language);
-      const oldSpec = completeGroup.find((note) => note.syllable)?.syllable;
-      const keepAutomation = oldSpec && validAutomationLayer(oldSpec.automation, phonemes.length, signature)
-        ? oldSpec.automation
-        : undefined;
-      const keptOffsets = oldSpec ? validUserOffsets(oldSpec.user, phonemes.length, signature) : {};
-      const user = Object.keys(keptOffsets).length ? { offsets: keptOffsets, signature } : undefined;
-      const spec: SyllableSpec = {
-        phonemes,
-        ...(language ? { language } : {}),
-        ...(keepAutomation ? { automation: keepAutomation } : {}),
-        ...(user ? { user } : {}),
-      };
-      const enteringChanged = !oldSpec
-        || oldSpec.phonemes[0] !== phonemes[0]
-        || normalizeLanguage(oldSpec.language) !== language;
-      prepared.push({
-        carrierId: members[0]!.id,
-        groupId,
-        memberIds: completeIds,
-        phonemes,
-        language,
-        ...(input.label !== undefined ? { label: input.label } : {}),
-        spec,
-        enteringChanged,
-      });
-    }
-
-    const byCarrier = new Map(prepared.map((item) => [item.carrierId, item]));
-    const sortedTrackNotes = sortNotes(track.notes);
-    const groupMembers = new Map<string, StudioNote[]>();
-    for (const note of sortedTrackNotes) {
-      const list = groupMembers.get(note.groupId) ?? [];
-      list.push(note);
-      groupMembers.set(note.groupId, list);
-    }
-    let nextNotes = track.notes.map((note) => {
-      const item = byCarrier.get(note.id);
-      if (item) {
-        const members = groupMembers.get(item.groupId) ?? [note];
-        const existingVoice = members.find((member) => member.lyric.trim() !== '');
-        const lyric = item.label !== undefined ? item.label : existingVoice?.lyric ?? note.lyric;
-        const pinyin = item.label !== undefined ? '' : existingVoice?.pinyin ?? note.pinyin;
-        return { ...stripPronunciation(note), lyric, pinyin, syllable: item.spec };
+      for (const id of input.noteIds) {
+        const oldSpec = byId.get(id)!.syllable;
+        const keepAutomation = oldSpec && validAutomationLayer(oldSpec.automation, phonemes.length, signature)
+          ? oldSpec.automation
+          : undefined;
+        const keptOffsets = oldSpec ? validUserOffsets(oldSpec.user, phonemes.length, signature) : {};
+        const user = Object.keys(keptOffsets).length ? { offsets: keptOffsets, signature } : undefined;
+        specsById.set(id, {
+          phonemes,
+          ...(language ? { language } : {}),
+          ...(keepAutomation ? { automation: keepAutomation } : {}),
+          ...(user ? { user } : {}),
+        });
+        if (input.label !== undefined) labelById.set(id, input.label);
       }
-      const members = groupMembers.get(note.groupId) ?? [];
-      if (members.length > 1 && members.some((member) => byCarrier.has(member.id))) {
-        return { ...stripPronunciation(note), lyric: '', pinyin: '' };
-      }
-      return note;
-    });
-
-    // 音素序列首音/显式语言变化：清前一相邻发音单元的跨音节 next 偏移。
-    const groupOrder: string[] = [];
-    const seenOrder = new Set<string>();
-    for (const note of sortNotes(nextNotes)) {
-      if (seenOrder.has(note.groupId)) continue;
-      seenOrder.add(note.groupId);
-      groupOrder.push(note.groupId);
-    }
-    const changedEntering = new Set(
-      prepared.filter((item) => item.enteringChanged).map((item) => item.groupId),
-    );
-    const clearNextForGroup = new Set<string>();
-    groupOrder.forEach((groupId, orderIndex) => {
-      if (!changedEntering.has(groupId) || orderIndex === 0) return;
-      clearNextForGroup.add(groupOrder[orderIndex - 1]!);
-    });
-    if (clearNextForGroup.size) {
-      nextNotes = nextNotes.map((note) => {
-        if (!clearNextForGroup.has(note.groupId) || !note.syllable?.user) return note;
-        const spec = note.syllable;
-        const sig = phonemeUnitSignature(spec.phonemes, spec.language);
-        if (!spec.user || spec.user.signature !== sig) return note;
-        const offsets = validUserOffsets(spec.user, spec.phonemes.length, sig);
-        if (!(NEXT_BOUNDARY_KEY in offsets)) return note;
-        delete offsets[NEXT_BOUNDARY_KEY];
-        const { user: _oldUser, ...rest } = spec;
-        return {
-          ...note,
-          syllable: Object.keys(offsets).length ? { ...rest, user: { offsets, signature: sig } } : rest,
-        };
-      });
     }
 
-    const scaled = scaleAutomationsForDurationChange(doc, track.notes, nextNotes);
-    return { ...track, notes: scaled };
+    return {
+      ...track,
+      notes: track.notes.map((note) => {
+        const spec = specsById.get(note.id);
+        if (!spec) return note;
+        const label = labelById.get(note.id);
+        return label !== undefined
+          ? { ...note, lyric: label, pinyin: '', syllable: spec }
+          : { ...note, syllable: spec };
+      }),
+    };
   });
 }
 

@@ -15,6 +15,8 @@ export { default as WindowBar } from './WindowBar';
 export type { WindowBarProps, WindowBarItem } from './WindowBar';
 export { default as AudioTrackEditor } from './AudioTrackEditor';
 export { useScoreEditor } from './use-score-editor';
+export { resolveLyricInput } from './lyric-input';
+export type { LyricInputHook } from './lyric-input';
 export { autoSnapDivision, AUTO_SNAP_MIN_PX } from './snap-grid';
 export { clipPointsToTickIntervals, isTickInIntervals, resolveCurveVisibleIntervals } from './window-layers';
 export { NOTE_RESIZE_ZONE_PX, canStartNoteResize, PIANO_ROLL_WINDOW_ID } from './types';
@@ -45,6 +47,7 @@ export {
 export type { AudioAsset, AudioAssetInput } from './audio-assets';
 export type {
   EditorBackend,
+  LyricInputHookInput,
   RenderStageEvent,
   SegmentRenderInput,
   SegmentRenderResult,

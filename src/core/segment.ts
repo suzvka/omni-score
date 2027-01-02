@@ -269,9 +269,8 @@ function validTokens(tokens: unknown): tokens is string[] {
 }
 
 /**
- * 按音节单元构建 units：显式 syllable.phonemes 优先且不调用 resolver；
- * 拖音（同 groupId）并入组首；休止自成单元（SP）；未命中/非法不能留空组 →
- * 占位 SP 并标记待修。
+ * 按音节单元构建 units：一音符一单元（groupId 不合并）；显式 syllable.phonemes 优先且不调用 resolver；
+ * 休止自成单元（SP）；未命中/非法不能留空组 → 占位 SP 并标记待修。
  */
 function buildUnits(
   notes: Segment['notes'],
@@ -281,7 +280,6 @@ function buildUnits(
   const unknown: string[] = [];
   const units: Unit[] = [];
   const defaultLanguage = cleanLanguage(options.trackLanguage) ?? cleanLanguage(options.language) ?? 'zh';
-  let open: { groupId: string; unit: Unit } | null = null;
 
   for (const note of notes) {
     if (note.rest) {
@@ -295,11 +293,6 @@ function buildUnits(
         pinyin: '',
         unknown: false,
       });
-      open = null;
-      continue;
-    }
-    if (open && open.groupId === note.groupId) {
-      open.unit.ids.push(note.id);
       continue;
     }
 
@@ -316,22 +309,21 @@ function buildUnits(
       if (validTokens(spec.phonemes)) {
         tokens = [...spec.phonemes];
         plannerSpec = spec;
+        isUnknown = spec.unknown === true;
       } else {
         isUnknown = true;
       }
     } else {
-      const hit = resolve?.(note.lyric, note.pinyin);
+      const hit = resolve?.(note.lyric, '');
       if (hit && !hit.unknown && validTokens(hit.tokens)) {
         tokens = [...hit.tokens];
-        pinyin = hit.pinyin;
         legacyPlan = note.legacyPlan;
       } else {
         isUnknown = true;
-        if (hit) pinyin = hit.pinyin;
       }
     }
 
-    if (isUnknown) unknown.push(note.lyric || note.pinyin || note.id);
+    if (isUnknown) unknown.push(note.lyric || note.id);
     const unit: Unit = {
       tokens,
       ids: [note.id],
@@ -345,7 +337,6 @@ function buildUnits(
       ...(legacyPlan ? { legacyPlan } : {}),
     };
     units.push(unit);
-    open = { groupId: note.groupId, unit };
   }
   return { units, unknown };
 }

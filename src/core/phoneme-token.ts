@@ -91,6 +91,7 @@ function sameOffsets(a: Record<string, number>, b: Record<string, number>): bool
 
 function sameSyllable(a: SyllableSpec, b: SyllableSpec): boolean {
   if (!sameStringArray(a.phonemes, b.phonemes) || a.language !== b.language) return false;
+  if (Boolean(a.unknown) !== Boolean(b.unknown)) return false;
   const autoA = a.automation;
   const autoB = b.automation;
   if ((autoA === undefined) !== (autoB === undefined)) return false;

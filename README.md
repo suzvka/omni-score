@@ -50,10 +50,10 @@ interface StudioNote {
   start: number;        // 起始 tick
   length: number;       // 长度 tick
   midi: number;
-  lyric: string;        // 显示标签 / G2P 输入；空字符串且无 syllable 音素 = 休止（不再截成单字）
-  pinyin: string;       // 发音覆写；空 = 由宿主 G2P 解析
-  groupId: string;      // 拖音合并：同组相邻音符共用一个音节
-  /** 结构化音节（只挂在组首载体）；phonemes 非空即视为有发音 */
+  lyric: string;        // 音节文本（音节-音素输入）/ 显示标签；不再截成单字
+  pinyin: string;       // 旧版汉字-拼音流程兼容字段；核心音节-音素解析不读取
+  groupId: string;      // 拖音分组信息（仅分组标签，不合并音节）
+  /** 该音符独立绑定的结构化音节（一音符一音节） */
   syllable?: SyllableSpec;
 }
 
@@ -84,7 +84,14 @@ interface PhonemeUserLayer {
 - 首尾外缘与邻句边界：句首首音素左缘 `headBoundary`（`positionSec = blocks[0].startSec`）与句尾末音素右缘 `tailBoundary`（`positionSec` = 末块右端）恒可拖（有音素块即解锁，不再要求存在垫片 SP）。纯函数 `phrasePhonemeLane` 接受 `headMinPositionSec` / `tailMaxPositionSec`（段相对秒）作为外缘极限；编辑器 `views` 自动用**上一句序列末端位置**（或全局时间 0）与**下一句序列起点位置**填充这两个极限——外缘可跨越大段句间静音自由伸缩，直到撞上相邻句序列的边界即停，任意两句序列永不重叠。拖外缘只改变首/末一个音素的时长，其余所有块位置与时长不动。
 - 宿主渲染对齐（重要）：显式 `sequencePositions` 存在时，`layout.phonemeDurations` 为 `[头垫SP, ...序列音素时长, 尾垫SP]`，`layout.headPadSeconds` 表示音频起点相对段起点的负偏移量（`offsetSec` 用 `-layout.headPadSeconds`），使第一个未垫音素在波形时间轴上精确落在 `segment.startSec + positions[0]`；`layout.notes` 各音符 `duration` 之和与 `Σ layout.phonemeDurations` 严格相等。宿主若按段音符总时长截齐波形或强校验 `Σ payload.effective == 段音符总秒`，需改为按序列跨度处理（详见包根外 CouplingRecord 与 `SegmentRenderResult.offsetSec` 约定）。旧 `planPhraseBoundaryPositions` / `planPhraseBoundaryOffset` / `planPhraseAllBoundaryPositions` 仅作为未显式序列的兼容换算函数保留。
 - 钢琴窗交互默认值：空白处非追加点击清空选区并关闭歌词编辑（`studio.resetFocus()`）；任何工具下只要按下会进入右缘改时值（与 `canStartNoteResize` 同一判定），悬停即显示 `ew-resize`。
-- 音符与音素编辑入口分工：**双击音符**只弹出「歌词」单框编辑（不再含发音覆写/候选拼音，拼音覆写仍可经 `patchPinyin` 等 API 写入）；**底部音素序列右键非休止实音块**弹出单音素重写浮层（编辑完整 token，如 `en/h`，删掉 `en/` 前缀则回退单元语言），`studio.rewritePhoneme(carrierId, tokenIndex, nextToken)` 提交并保持当前所有音素时长与首尾外缘位置不变（写入显式序列位置固化，一次撤销）。SP 休止与合成休止块不可右键重写。音素标签用 `phonemeDisplayLabel(token, unitLanguage)` 智能显隐前缀：前缀缺省或与单元语言一致只显本体，否则显 `lang/本体`。
+- 音符与音素单向链接（音符级链接组件 `src/core/note-syllable-link.ts`）：人声轨**一音符一音节**，`groupId` 仅作拖音分组标签（`mergeSelection`/`splitSelection` 只改分组信息、`slurGroupsOf` 查询分组），`groupId` 不合并音节也不清空成员歌词。
+  1. **创建音符**（`addNotes` / `createNote`）同步创建 `syllable` 并写入 `phonemeSequences` 初始边界：音节总跨度等于音符起止区间、内部音素均分（resolver 未命中用 `SP` 兜底并标 `unknown: true`）。
+  2. 创建后音素时长可自由拖边界调整；改音符 `length` **不改变音素时长**；改音符 `start` 使其音节所有边界**刚性平移**而内部时长不变。
+  3. **删除音符**连带删除其音节音素，其余音节的每个音素位置不变，空隙按时间轴规则补休止 SP（超断段阈值则分段）并清理孤儿序列 key。
+  4. **覆写歌词（音节文本）**（`setLyric`/`fillLyrics`/`patchText`）只重建目标音符音节并把其序列区间重置为 `[音符起点, 音符终点]` 均分（共享边界处只触及相邻那一个共享点，邻居内部边界不动）；`setPinyin` 只写兼容字段不动音节。`setTempo` 之外的缩放耦合已移除。
+  5. **覆写音素**（`rewritePhoneme`/`rewriteGroupPhonemeToken`）只换目标 token，不改歌词/拼音/分组，不改任何音素位置与时长，不动其它音节的 syllable 层，也不会因改成多韵母导致跨词组合而拒绝。
+- 歌词输入宿主钩子：`EditorBackend.lyricInput` 在单音符歌词录入和批量填词时触发；宿主可在钩子内把汉字转成音节/拼音字符串数组返回，核心将其作为 `note.lyric`（音节）并按音节→音素 `resolveSyllable(syllable, '')` 解析。
+- 音符与音素编辑入口分工：**双击音符**只弹出「歌词」单框编辑；**底部音素序列右键非休止实音块**弹出单音素重写浮层（编辑完整 token，如 `en/h`，删掉 `en/` 前缀则回退单元语言），`studio.rewritePhoneme(carrierId, tokenIndex, nextToken)` 提交并保持当前所有音素位置与时长不变（一次撤销）。SP 休止与合成休止块不可右键重写。音素标签用 `phonemeDisplayLabel(token, unitLanguage)` 智能显隐前缀：前缀缺省或与单元语言一致只显本体，否则显 `lang/本体`。
 - 音符吸附：不再提供固定档位下拉，只保留自动吸附开关（工具栏“吸附”按钮或快捷键 `Q`）。开启时（`view.snapEnabled = true`）吸附分母 `view.snap` 由 `autoSnapDivision(pxPerTick, ticksPerBeat)` 随缩放自动维护：取屏幕上间距不小于 `AUTO_SNAP_MIN_PX`（12px）的最细时值网格，网格细分线阈值同步为 12px，所见网格即吸附步长；关闭时 `view.snap = 0`（自由移动）。`cycleSnap()` 保留原名但语义改为开关切换。
 
 ### 结构化音节与三层音素时长
@@ -105,7 +112,7 @@ interface PhonemeUserLayer {
 
 宿主/工具写接口（均为纯函数）：
 
-- `applySyllableUnits(doc, inputs, trackId?)`：批量写入 `{ noteIds, phonemes, language?, label? }`，写入组首载体；校验非空 token、同组、完整覆盖连续拖音组；签名不变保留有效编辑/用户层，首音素或显式语言变化时清理前一相邻单元的 `'next'` 偏移。
+- `applySyllableUnits(doc, inputs, trackId?)`：批量写入 `{ noteIds, phonemes, language?, label? }`，为每个 `noteIds` 中的目标音符独立写入音节副本（不要求整组覆盖、不清除其它音符歌词）；校验非空 token 与 id 唯一存在；签名不变保留各音符自身有效编辑/用户层，不改邻居 `user` 偏移。
 - `applyAutomationDurations(doc, slices, trackId?)`：写 `{ carrierId, durations, signature? }` 到编辑层；整批原子校验（长度、有限非负、总和 > 0、签名匹配），保留用户层。
 - `setUserBoundaryOffsets(doc, edits, trackId?)`：稀疏写 `{ carrierId, key, offsetRatio }`；`null` 或绝对值 `< 1e-12` 删除键；拒绝越界键和非有限值。
 - `setPhonemeSequencePositions(doc, key, positions, trackId?, unitSync?)`：写入（`positions = null` 时删除）`VocalTrack.phonemeSequences[key]`（校验长度 >= 2、有限、相邻差 >= 1e-4）；`unitSync` 传入 `{ carrierId, durations }[]` 时同步覆写对应载体 `syllable.automation.durations` 并删除 `syllable.user`，保证乐谱内的音素时长记录与序列真相一致。
@@ -128,7 +135,7 @@ next = applyAutomationDurations(next, [{
 }]);
 ```
 
-旧版 JSON 的 `note.phonemes: { auto?, edited? }` 仅做运行时兼容读取（按 `legacyPlan` 迁移为下层比例/用户边界比例后走同一投影），新数据只写 `note.syllable`；`setLyric` / `setPinyin` 会清空整组旧 `syllable`，且歌词保留完整 `trim()` 文本不再截成单码点。`mergeSelection` / `splitSelection` 把保留的 `syllable` 归并到组首载体，并按组预算变化等比重建编辑层、保留用户层比例。
+旧版 JSON 的 `note.phonemes: { auto?, edited? }` 仅做运行时兼容读取，新数据只写 `note.syllable`；`setLyric` 覆写目标音符并重建其 `syllable`（保留完整 `trim()` 文本、清 `pinyin`），`setPinyin` 仅作旧字段兼容写入不动音节，`mergeSelection` / `splitSelection` 只改 `groupId` 分组标签。音符级链接统一由 `reconcileSyllableSequences` / `createSyllableForLyric` / `slurGroupsOf` 协调。
 
 ## 第三方格式导入导出适配接口
 
@@ -201,7 +208,8 @@ export default function Page() {
 
 | 方法 | 必需 | 说明 |
 |---|---|---|
-| `resolveSyllable(lyric, pinyin)` | 否 | 同步发音解析；显式 `syllable.phonemes` 模式下可不提供；未就绪时返回 `unknown: true` 即可 |
+| `lyricInput?(input)` | 否 | 歌词输入钩子：入参 `{ text, noteIds, trackId }`；返回与 `noteIds` 对齐的音节文本数组写入 `lyric` 并重建音节（汉字→拼音宿主可在此转换）；返回 `undefined` 沿用默认输入规则 |
+| `resolveSyllable(lyric, pinyin)` | 否 | 同步音节→音素解析（链接组件传音节文本与空拼音）；显式 `syllable.phonemes` 模式下可不提供；未就绪时返回 `unknown: true` 即可 |
 | `pinyinCandidates?(lyric)` | 否 | 多音字候选（歌词编辑器显示） |
 | `prepareVoice?(voiceId, language, report)` | 否 | 声库/词典准备；`voiceId` 或 `language` 变化时调用，上报进度与就绪态 |
 | `validateConfig?(config)` | 否 | 配置校验，返回错误文案或 `null` |

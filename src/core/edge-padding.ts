@@ -369,6 +369,10 @@ export function buildPhrasePhonemeLayout(
   const isVowel = options.isVowel
     ? (token: string, index: number) => options.isVowel!(token, index, unitLanguages[index] ?? defaultLanguage)
     : (token: string, index: number) => isPhraseVowelToken(token, unitLanguages[index] ?? defaultLanguage);
+  const hasExplicitSequence = validSequencePositions(
+    inputPayload.sequencePositions,
+    phonemes.length - (headPad > 0 ? 1 : 0) - (tailPad > 0 ? 1 : 0),
+  );
   const spans = splitPhonemeWords(phonemes.map((p) => p.token), unitOf, isVowel);
   const groups = spans.map((span, index) => ({
     phonemes: span.count,
@@ -381,7 +385,15 @@ export function buildPhrasePhonemeLayout(
     || coveredNotes !== padded.length
     || groups.some((group) => group.phonemes < 1 || group.notes < 1)
   ) {
-    throw new Error('同一发音单元被切分为多个词：请先将该单元拆分为独立音节');
+    if (!hasExplicitSequence) {
+      throw new Error('同一发音单元被切分为多个词：请先将该单元拆分为独立音节');
+    }
+    groups.length = 0;
+    for (let ui = 0; ui < units.length; ui += 1) {
+      const from = units[ui]!.firstNoteIndex;
+      const to = units[ui + 1]?.firstNoteIndex ?? padded.length;
+      groups.push({ phonemes: units[ui]!.tokens.length, notes: Math.max(1, to - from) });
+    }
   }
 
   // 自然基线权重：取不含用户层的 baseEffective（缺省 effective）；用户偏移稍后直接在扁平时间线上叠加。
@@ -719,13 +731,6 @@ export function phrasePhonemeBlocks(
   options: BuildPhrasePhonemeLayoutOptions = {},
 ): PhonemeBlock[] {
   const base = phonemeBlocks(groups, payload.effective ?? []);
-  let layout: PhrasePhonemeLayout;
-  try {
-    // 音素条块必须与未合并的 groups / payload.effective 一一对应，忽略 mergeShortRests。
-    layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
-  } catch {
-    return base;
-  }
   if (validSequencePositions(payload.sequencePositions, base.length)) {
     const pos = payload.sequencePositions;
     return base.map((block, index) => ({
@@ -733,6 +738,13 @@ export function phrasePhonemeBlocks(
       startSec: pos[index]!,
       durSec: pos[index + 1]! - pos[index]!,
     }));
+  }
+  let layout: PhrasePhonemeLayout;
+  try {
+    // 音素条块必须与未合并的 groups / payload.effective 一一对应，忽略 mergeShortRests。
+    layout = buildPhrasePhonemeLayout(segmentNotes, payload, { ...options, mergeShortRests: false });
+  } catch {
+    return base;
   }
   const headCount = layout.headPadSeconds > 0 ? 1 : 0;
   const tailCount = layout.tailPadSeconds > 0 ? 1 : 0;

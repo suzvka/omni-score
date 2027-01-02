@@ -13,6 +13,7 @@ export * from './core/timeline';
 export * from './core/doc-ops';
 export * from './core/phonemes';
 export * from './core/phoneme-token';
+export * from './core/note-syllable-link';
 export * from './core/midi';
 export * from './core/edge-padding';
 export * from './core/segment';
