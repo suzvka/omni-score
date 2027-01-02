@@ -210,7 +210,7 @@ export default function Page() {
 |---|---|---|
 | `lyricInput?(input)` | 否 | 歌词输入钩子：入参 `{ text, noteIds, trackId }`；返回与 `noteIds` 等长对齐的音节文本数组写入 `lyric` 并重建音节（汉字→拼音宿主可在此转换）；返回 `undefined` 或长度不匹配时沿用默认输入规则 |
 | `resolveSyllable(lyric, pinyin)` | 否 | 同步音节→音素解析（链接组件传音节文本与空拼音）；显式 `syllable.phonemes` 模式下可不提供；未就绪时返回 `unknown: true` 即可 |
-| `pinyinCandidates?(lyric)` | 否 | 多音字候选（歌词编辑器显示） |
+| `pinyinCandidates?(lyric)` | 否 | 多音字候选查询（保留的兼容接口；当前歌词输入框为单框音节输入，UI 暂不展示候选列表） |
 | `prepareVoice?(voiceId, language, report)` | 否 | 声库/词典准备；`voiceId` 或 `language` 变化时调用，上报进度与就绪态 |
 | `validateConfig?(config)` | 否 | 配置校验，返回错误文案或 `null` |
 | `canRender?(config)` | 否 | 当前是否允许生成音频 / 音素时长预测 |
