@@ -1,11 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ScoreEditor, TrackBar, EditorThemeProvider, createAudioAsset, registerAudioAsset, PIANO_ROLL_WINDOW_ID } from '../src/react/index';
+import { ScoreEditor, EditorThemeProvider, createAudioAsset, registerAudioAsset, PIANO_ROLL_WINDOW_ID } from '../src/react/index';
 import type { EditorBackend, CurvePreset, CurveWindowSpec, WindowGroup, AudioReadyEvent } from '../src/react/index';
-import { DEFAULT_REST_SPLIT, emptyAudioTrack, emptyVocalTrack } from '../src/core/types';
+import { DEFAULT_REST_SPLIT } from '../src/core/types';
 import type { Segment, StudioNote, StudioDoc } from '../src/core/types';
-import { addTrack, removeTrack, renameTrack, suggestTrackName } from '../src/core/tracks';
 import { resolveTimeline, splitSegments } from '../src/core/timeline';
+import { MultiTrackPanel } from './multi-track-panel';
 
 const DICT: Record<string, string[]> = {
   春: ['ch', 'un'], 眠: ['m', 'ian'], 不: ['b', 'u'], 觉: ['j', 've'], 晓: ['x', 'iao'],
@@ -290,6 +290,7 @@ function App() {
   const params = new URLSearchParams(window.location.search);
   const [theme, setTheme] = useState<'dark' | 'light'>(params.get('theme') === 'light' ? 'light' : 'dark');
   const [clean, setClean] = useState(params.get('clean') === '1');
+  const [view, setView] = useState<'editor' | 'tracks'>(params.get('view') === 'tracks' ? 'tracks' : 'editor');
   const [doc, setDoc] = useState<StudioDoc>(() => buildDoc());
   const [activeTrackId, setActiveTrackId] = useState<string>('vt_main');
   const curveWindows = useMemo<CurveWindowSpec[]>(() => [{ id: 'pitch', label: '音高', color: '#e3b96b', min: 48, max: 84, yAxis: 'midi', slot: 'under-notes', visibility: { type: 'sounding' } }], []);
@@ -309,6 +310,11 @@ function App() {
     <>
       <div className="pg-bar">
         <strong>omni-score playground</strong>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, paddingRight: 8, borderRight: '1px solid rgba(255,255,255,0.12)', whiteSpace: 'nowrap', flexShrink: 0 }}>
+          <span style={{ opacity: 0.7, marginRight: 2 }}>宿主视图：</span>
+          <button data-host-view="editor" data-active={view === 'editor'} onClick={() => setView('editor')}>编辑组件</button>
+          <button data-host-view="tracks" data-active={view === 'tracks'} onClick={() => setView('tracks')}>多轨组件</button>
+        </span>
         <button data-active={theme === 'dark'} onClick={() => setTheme('dark')}>深色主题</button>
         <button data-active={theme === 'light'} onClick={() => setTheme('light')}>浅色主题</button>
         <button onClick={() => setClean((c) => !c)}>隐藏顶栏(纯净截图)</button>
@@ -317,47 +323,39 @@ function App() {
       </div>
       <EditorThemeProvider mode={theme}>
         <div className="pg-host" style={{ flexDirection: 'column' }}>
-          <div data-host-trackbar-region="1" style={{ flexShrink: 0 }}>
-            <TrackBar
-              tracks={doc.tracks}
-              activeTrackId={activeTrackId}
-              onSelectTrack={setActiveTrackId}
-              onAddVocalTrack={() => {
-                const track = emptyVocalTrack(suggestTrackName(doc, 'vocal'));
-                setDoc(addTrack(doc, track));
-                setActiveTrackId(track.id);
-              }}
-              onAddAudioTrack={() => {
-                const track = emptyAudioTrack(suggestTrackName(doc, 'audio'));
-                setDoc(addTrack(doc, track));
-                setActiveTrackId(track.id);
-              }}
-              onRenameTrack={(id, name) => setDoc((prev) => renameTrack(prev, id, name))}
-              onRemoveTrack={(id) => {
-                const next = removeTrack(doc, id);
-                setDoc(next);
-                if (activeTrackId === id) setActiveTrackId(next.tracks[0]?.id ?? '');
-              }}
-            />
-          </div>
-          <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-            <ScoreEditor
-              backend={backend}
-              doc={doc}
-              onDocChange={setDoc}
-              activeTrackId={activeTrackId}
-              onActiveTrackChange={setActiveTrackId}
-              suspendAutoPrewarm
-              voiceId="yungui_lite"
-              language="zh"
-              renderConfig={{ voice: 'demo' }}
-              theme={theme}
-              curvePresets={CURVE_PRESETS}
-              curveWindows={curveWindows}
-              windowGroups={windowGroups}
-              renderSettingsSlot={<HostSettings />}
-              style={{ flex: 1, height: '100%' }}
-            />
+          <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}>
+            {view === 'editor' ? (
+              <div data-host-editor-view="1" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex' }}>
+                <ScoreEditor
+                  backend={backend}
+                  doc={doc}
+                  onDocChange={setDoc}
+                  activeTrackId={activeTrackId}
+                  onActiveTrackChange={setActiveTrackId}
+                  suspendAutoPrewarm
+                  voiceId="yungui_lite"
+                  language="zh"
+                  renderConfig={{ voice: 'demo' }}
+                  theme={theme}
+                  curvePresets={CURVE_PRESETS}
+                  curveWindows={curveWindows}
+                  windowGroups={windowGroups}
+                  renderSettingsSlot={<HostSettings />}
+                  style={{ flex: 1, height: '100%' }}
+                />
+              </div>
+            ) : (
+              <MultiTrackPanel
+                doc={doc}
+                activeTrackId={activeTrackId}
+                onSelectTrack={setActiveTrackId}
+                onOpenEditor={(trackId) => {
+                  setActiveTrackId(trackId);
+                  setView('editor');
+                }}
+                onDocChange={setDoc}
+              />
+            )}
           </div>
         </div>
       </EditorThemeProvider>
